@@ -97,6 +97,27 @@ pub fn terminal(review: &ReviewDetail) -> Option<Outcome> {
     }
 }
 
+/// Why a review's result is incomplete, in the codes its detail prints: the
+/// review-level gap, then the CODE gaps, then each environment assessment's,
+/// each code once.
+pub(crate) fn gaps(review: &ReviewDetail) -> Vec<String> {
+    let mut gaps: Vec<String> = review_gap(review).map(str::to_owned).into_iter().collect();
+    if let Some(code) = code_assessment(review) {
+        gaps.extend(code_gap(code).unwrap_or_default());
+    } else if code_unavailable(review) {
+        gaps.push("CODE_ASSESSMENT_UNAVAILABLE".to_owned());
+    }
+    gaps.extend(
+        review
+            .assessments
+            .iter()
+            .flat_map(|item| gap(item).unwrap_or_default()),
+    );
+    let mut seen = std::collections::HashSet::new();
+    gaps.retain(|code| seen.insert(code.clone()));
+    gaps
+}
+
 /// A review-level gap, apart from the CODE and environment assessment gaps.
 pub(crate) fn review_gap(review: &ReviewDetail) -> Option<&'static str> {
     if usize::try_from(review.assessment_count).ok() != Some(review.assessments.len()) {
@@ -336,10 +357,12 @@ mod tests {
             head_commit_sha: None,
             open_items: None,
             pull_request_number: Some(7),
+            merge_group_pull_request_numbers: None,
             repository_id: None,
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(1),
             local_reverifications: Vec::new(),
+            environment_coverage: None,
         }
     }
 
@@ -354,6 +377,7 @@ mod tests {
             lifecycle_state: lifecycle_state.to_owned(),
             remediation: None,
             evidence_refs: Vec::new(),
+            rule_refs: Vec::new(),
         }
     }
 
