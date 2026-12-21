@@ -11,7 +11,9 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use proofline_cli::api::{Api, ApiError, Http};
+use proofline_cli::api::{
+    Api, ApiError, ConfigurationProblem, ConfigurationViolation, FileOwner, Http, LockOwner,
+};
 use proofline_cli::device::{self, DeviceError};
 use proofline_cli::origin::Origin;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -21,6 +23,7 @@ use uuid::Uuid;
 const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const OTHER_ORG: &str = "0190f3a0-0000-7000-8000-000000000002";
 const TOKEN: &str = "pld_secretsecretsecret";
+const SETUP_LOGIN: &str = "proofline init";
 const REPOSITORY: &str = "0190f3a0-0000-7000-8000-000000000022";
 const SELECTED_REVIEW: &str = "0190f3a0-0000-7000-8000-000000000033";
 
@@ -185,10 +188,21 @@ async fn cli_for_organization(
     organization: &str,
     use_flag: bool,
 ) -> std::process::Output {
+    cli_with_token(origin, args, directory, organization, use_flag, TOKEN).await
+}
+
+async fn cli_with_token(
+    origin: &str,
+    args: &[&str],
+    directory: &std::path::Path,
+    organization: &str,
+    use_flag: bool,
+    token: &str,
+) -> std::process::Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
         .args(["--base-url", origin])
-        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PROOFLINE_TOKEN", token)
         // An explicit token must work without a reachable keychain bus.
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -225,6 +239,8 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
     ] {
         let requests = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&requests);
+        let setup_reads = Arc::new(AtomicUsize::new(0));
+        let observed_setup = Arc::clone(&setup_reads);
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let origin = format!("http://{}", socket.local_addr().unwrap());
@@ -260,6 +276,13 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
                     assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
                     Json(json!({ "scopes": ["setup:write", "org:configure"], "state": "ENDED" }))
                 }),
+            )
+            .route(
+                "/mcp",
+                post(move || async move {
+                    observed_setup.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::FORBIDDEN
+                }),
             );
                 tokio::spawn(async move {
                     axum::serve(listener, app).await.unwrap();
@@ -268,6 +291,14 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
         let output = cli(&origin, &["status"]).await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // With no `proofline` on PATH, each repair names this binary, the
+        // service and the token's organization once.
+        let prefix = format!(
+            "{} --base-url {origin} --org {ORG} ",
+            std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+                .unwrap()
+                .display()
+        );
         assert!(stdout.contains(&format!("console: {origin}")), "{stdout}");
         assert!(stdout.contains(&format!("organization: {ORG}")), "{stdout}");
         assert!(stdout.contains("token: PROOFLINE_TOKEN"), "{stdout}");
@@ -282,8 +313,11 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
                 stdout.contains("setup delegation: ended for setup:write, org:configure"),
                 "{stdout}"
             );
+            // A browser sign-in cannot renew it while PROOFLINE_TOKEN is set.
             assert!(
-                stdout.contains("--scope setup:write --scope org:configure`"),
+                stdout.contains(&format!(
+                    "review access still works. Unset PROOFLINE_TOKEN, then run `{prefix}init` and approve it in the browser\n"
+                )),
                 "{stdout}"
             );
             assert!(stderr.is_empty(), "{stderr}");
@@ -291,7 +325,7 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert!(stdout.contains("server:"), "{stdout}");
             assert!(!stdout.contains("accepted the token"), "{stdout}");
-            assert!(stderr.contains("proofline:"), "{stderr}");
+            assert!(stderr.starts_with("error: "), "{stderr}");
             if let Some(status) = status {
                 assert!(
                     stderr.contains(&format!("HTTP {}", status.as_u16())),
@@ -299,13 +333,20 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
                 );
             }
             if status == Some(StatusCode::UNAUTHORIZED) {
-                assert!(stdout.contains("run `proofline login`"), "{stdout}");
+                assert!(
+                    stdout.lines().any(|line| line
+                        == format!(
+                            "server: the token is expired, revoked or malformed; PROOFLINE_TOKEN takes precedence over a stored sign-in; replace it with a working token, or unset it and run `{prefix}login`"
+                        )),
+                    "{stdout}"
+                );
             }
         }
         assert_eq!(
             requests.load(Ordering::SeqCst),
             usize::from(status.is_some())
         );
+        assert_eq!(setup_reads.load(Ordering::SeqCst), 0);
         if let Some(server) = server {
             server.abort();
         }
@@ -415,13 +456,23 @@ async fn asynchronous_pull_request_acknowledgment_respects_json_without_polling(
             String::from_utf8_lossy(&output.stderr)
         );
         let acknowledgment: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut expected = json!({
+            "review_id": SELECTED_REVIEW,
+            "review_url": format!("{}/orgs/by-id/{ORG}/reviews/{SELECTED_REVIEW}", origin.trim_end_matches('/')),
+        });
+        if !existing {
+            expected["model_warning"] = rules_only_warning();
+        }
+        assert_eq!(acknowledgment, expected, "existing={existing}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
-            acknowledgment,
-            json!({
-                "review_id": SELECTED_REVIEW,
-                "review_url": format!("{}/orgs/by-id/{ORG}/reviews/{SELECTED_REVIEW}", origin.trim_end_matches('/')),
-            })
+            stderr
+                .matches("This review checks fixed rules only: No model is set up.")
+                .count(),
+            usize::from(!existing),
+            "{stderr}"
         );
+        assert!(!stderr.contains('\u{1b}'), "{stderr}");
         assert_eq!(fixture.requests.lock().unwrap().len(), 1);
         assert!(fixture.detail_reads.lock().unwrap().is_empty());
     }
@@ -553,7 +604,7 @@ async fn serve(fake: Fake) -> Origin {
             }),
         )
         .route(
-            "/api/v1/organizations/{org}/repositories/{repo}/pull-requests/{n}/review",
+            "/v2/orgs/{org}/repos/{repo}/pulls/{n}/reviews",
             post(|| async {
                 (
                     StatusCode::BAD_REQUEST,
@@ -681,6 +732,26 @@ async fn a_review_reads_with_unknown_fields_and_keeps_its_gap() {
             .unwrap()
             .validate(&result)
             .unwrap();
+        // The editor result reads the same review under the same outcome and
+        // exit status, without the raw document.
+        let output = cli(
+            &console,
+            &[
+                "findings",
+                "--review",
+                "0190f3a0-0000-7000-8000-0000000000aa",
+                "--editor",
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let editor: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(editor["schema"], "proofline.editor-result.v1");
+        assert_eq!(editor["outcome"], "INCOMPLETE");
+        assert_eq!(editor["review_url"], result["review_url"]);
+        assert_eq!(editor["head"], "89abcdef0123456789abcdef0123456789abcdef");
+        assert!(editor.get("review").is_none());
+        assert!(!editor["incomplete"].as_array().unwrap().is_empty());
 
         let wrong = Api::new(
             Http::new(serve(Fake::default()).await).unwrap(),
@@ -715,6 +786,165 @@ async fn a_refused_review_request_names_the_reason_without_terminal_control() {
     };
     assert_eq!(*status, 400);
     assert_eq!(detail, "No environment links acme/web.\u{FFFD}[2J");
+}
+
+/// The error a review read returns when every route answers with `body`.
+async fn refused_with(status: StatusCode, body: Value) -> ApiError {
+    let app = Router::new().fallback(move || {
+        let body = body.clone();
+        async move {
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/problem+json")],
+                body.to_string(),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let origin = Origin::parse(&format!("http://{address}")).unwrap();
+    let api = Api::new(Http::new(origin).unwrap(), SecretString::from(TOKEN), org());
+    api.review(Uuid::nil()).await.unwrap_err()
+}
+
+fn v2(kind: &str, members: Value) -> Value {
+    let mut body = json!({
+        "type": format!("urn:proofline:api:v2:{kind}"),
+        "title": "Configuration not written",
+        "status": 409,
+        "detail": "The write was refused.",
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(members.as_object().unwrap().clone());
+    body
+}
+
+#[tokio::test]
+async fn v2_configuration_problems_keep_their_type_and_recovery_members() {
+    let cases = [
+        (
+            v2(
+                "key_owned_by_file",
+                json!({ "key": "review_depth", "owner": {
+                    "path": ".proofline.yaml\u{1b}[2J", "commit_sha": "0a1b", "line": 7 } }),
+            ),
+            ConfigurationProblem::KeyOwnedByFile {
+                key: "review_depth".to_owned(),
+                owner: FileOwner {
+                    path: ".proofline.yaml\u{FFFD}[2J".to_owned(),
+                    commit_sha: "0a1b".to_owned(),
+                    line: 7,
+                },
+            },
+        ),
+        (
+            v2(
+                "key_locked",
+                json!({ "key": "review_depth", "owner": {
+                    "layer": "enterprise", "resource_id": "ent_1" } }),
+            ),
+            ConfigurationProblem::KeyLocked {
+                key: "review_depth".to_owned(),
+                owner: LockOwner {
+                    layer: "enterprise".to_owned(),
+                    resource_id: "ent_1".to_owned(),
+                },
+            },
+        ),
+        (
+            v2(
+                "approval_required",
+                json!({ "approval_id": "apr_1",
+                    "approval_url": "https://proofline.example/approvals/apr_1",
+                    "approval_categories": ["data_retention", "model_routing"] }),
+            ),
+            ConfigurationProblem::ApprovalRequired {
+                approval_id: "apr_1".to_owned(),
+                approval_url: "https://proofline.example/approvals/apr_1".to_owned(),
+                approval_categories: vec!["data_retention".to_owned(), "model_routing".to_owned()],
+            },
+        ),
+        (
+            v2(
+                "invalid_configuration",
+                json!({ "errors": [{ "key": "retention.days", "reason": "must be at most 365" }] }),
+            ),
+            ConfigurationProblem::InvalidConfiguration {
+                errors: vec![ConfigurationViolation {
+                    key: "retention.days".to_owned(),
+                    reason: "must be at most 365".to_owned(),
+                }],
+            },
+        ),
+    ];
+    for (body, expected) in cases {
+        let kind = body["type"].as_str().unwrap().to_owned();
+        let error = refused_with(StatusCode::CONFLICT, body).await;
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.problem_type(), Some(kind.as_str()));
+        assert_eq!(error.configuration(), Some(&expected), "{kind}");
+        let ApiError::Problem { detail, .. } = &error else {
+            panic!("expected a problem, got {error:?}");
+        };
+        assert_eq!(detail, "The write was refused.");
+    }
+}
+
+#[tokio::test]
+async fn legacy_unknown_and_malformed_problems_stay_plain_http_errors() {
+    let legacy = refused_with(
+        StatusCode::FORBIDDEN,
+        json!({ "title": "Forbidden", "detail": "No access.\u{1b}[2J",
+            "code": "repository_write_access_required" }),
+    )
+    .await;
+    assert_eq!(legacy.status(), Some(403));
+    assert_eq!(legacy.code(), Some("repository_write_access_required"));
+    assert_eq!(legacy.problem_type(), None);
+    assert_eq!(legacy.configuration(), None);
+    assert!(
+        legacy
+            .to_string()
+            .ends_with("HTTP 403: No access.\u{FFFD}[2J")
+    );
+
+    let unknown = refused_with(
+        StatusCode::CONFLICT,
+        v2("request_id_conflict", json!({ "key": "review_depth" })),
+    )
+    .await;
+    assert_eq!(unknown.status(), Some(409));
+    assert_eq!(
+        unknown.problem_type(),
+        Some("urn:proofline:api:v2:request_id_conflict")
+    );
+    assert_eq!(unknown.configuration(), None);
+
+    for malformed in [
+        v2("approval_required", json!({ "approval_id": "apr_1" })),
+        v2(
+            "key_locked",
+            json!({ "key": "review_depth", "owner": "enterprise" }),
+        ),
+        v2("invalid_configuration", json!({ "errors": "many" })),
+    ] {
+        let error = refused_with(StatusCode::CONFLICT, malformed).await;
+        assert_eq!(error.status(), Some(409));
+        assert!(error.problem_type().is_some());
+        assert_eq!(error.configuration(), None);
+        assert!(
+            error
+                .to_string()
+                .ends_with("HTTP 409: The write was refused.")
+        );
+    }
+
+    let unreadable = refused_with(StatusCode::CONFLICT, json!("not a problem")).await;
+    assert_eq!(unreadable.status(), Some(409));
+    assert_eq!(unreadable.problem_type(), None);
+    assert!(unreadable.to_string().ends_with("HTTP 409: Conflict"));
 }
 
 #[tokio::test]
@@ -897,13 +1127,24 @@ async fn requested_review(
         )
             .into_response();
     }
-    Json(json!({
+    let mut started = json!({
         "review_id": SELECTED_REVIEW,
         "run_number": 7,
         "existing": fixture.existing,
         "automatic_reviews_paused": false,
-    }))
-    .into_response()
+    });
+    // The server warns only on a review this request started.
+    if !fixture.existing {
+        started["model_warning"] = rules_only_warning();
+    }
+    Json(started).into_response()
+}
+
+fn rules_only_warning() -> Value {
+    json!({
+        "reason_code": "MODEL_NOT_CONFIGURED",
+        "cause": "No model is set up.\u{1b}[2J Choose one in Settings.",
+    })
 }
 
 async fn selected_review(
@@ -953,9 +1194,7 @@ async fn serve_review_request(fixture: ReviewRequestFixture) -> Origin {
             get(selected_review),
         )
         .route(
-            &format!(
-                "/api/v1/organizations/{ORG}/repositories/{{repository}}/pull-requests/{{number}}/review"
-            ),
+            &format!("/v2/orgs/{ORG}/repos/{{repository}}/pulls/{{number}}/reviews"),
             post(requested_review),
         )
         .with_state(fixture);
@@ -1136,9 +1375,7 @@ async fn unreviewed(requested: Arc<AtomicUsize>) -> Origin {
             }),
         )
         .route(
-            &format!(
-                "/api/v1/organizations/{ORG}/repositories/{FIRST_REPOSITORY}/pull-requests/7/review"
-            ),
+            &format!("/v2/orgs/{ORG}/repos/{FIRST_REPOSITORY}/pulls/7/reviews"),
             post(move || async move {
                 requested.fetch_add(1, Ordering::SeqCst);
                 Json(json!({
@@ -1479,7 +1716,7 @@ async fn ci_console(
         )
         .route(
             &format!(
-                "/api/v1/organizations/{ORG}/repositories/{CI_REPOSITORY}/pull-requests/12/review"
+                "/v2/orgs/{ORG}/repos/{CI_REPOSITORY}/pulls/12/reviews"
             ),
             post(|| async {
                 Json(json!({
@@ -2781,8 +3018,22 @@ async fn history_and_run_send_the_matched_name_without_its_owner() {
             vec![runs.clone()],
         ),
         (vec!["history", "--pr", "7"], vec![runs.clone()]),
+        (vec!["history", "--pr", "7", "--json"], vec![runs.clone()]),
         (
             vec!["run", "--repo", "owner/repo", "--pr", "7", "--run", "2"],
+            vec![runs.clone(), run.clone()],
+        ),
+        (
+            vec![
+                "run",
+                "--repo",
+                "owner/repo",
+                "--pr",
+                "7",
+                "--run",
+                "2",
+                "--json",
+            ],
             vec![runs.clone(), run.clone()],
         ),
         (
@@ -2815,6 +3066,307 @@ async fn history_and_run_send_the_matched_name_without_its_owner() {
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(reads(&requests), std::slice::from_ref(&runs), "{args:?}");
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn routing_off_a_terminal_and_with_json_prints_the_unchanged_document() {
+    let routing = json!({"status": "SUPPORTED", "version": "v3",
+        "plan": {"repository_id": REPOSITORY, "base_sha": "a", "head_sha": "b",
+                 "change_digest_sha256": "c", "files": [], "assessments": [], "fallback_causes": []},
+        "findings": []});
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let body = routing.clone();
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        let body = body.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            seen.lock().unwrap().push(path.clone());
+            if path.ends_with("/routing") {
+                return Json(body);
+            }
+            Json(json!({}))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let path = format!("/api/v1/organizations/{ORG}/reviews/{SELECTED_REVIEW}/routing");
+    for args in [
+        vec!["routing", SELECTED_REVIEW],
+        vec!["routing", SELECTED_REVIEW, "--json"],
+    ] {
+        let output = cli(&origin, &args).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            routing,
+            "{args:?}"
+        );
+        let sent: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter(|sent| sent.contains("/reviews/"))
+            .collect();
+        assert_eq!(sent, std::slice::from_ref(&path), "{args:?}");
+    }
+    server.abort();
+}
+
+/// A review page with an audit beside an ordinary review.
+fn reviews_page() -> Value {
+    json!({
+        "items": [
+            {"id": SELECTED_REVIEW, "kind": "REVISION_SCAN", "audit_mode": "CODE_ONLY",
+             "status": "COMPLETED", "finding_count": 0},
+            {"id": REPOSITORY, "kind": "PULL_REQUEST", "audit_mode": null,
+             "status": "COMPLETED", "finding_count": 0}
+        ],
+        "truncated": true,
+        "next_cursor": "next"
+    })
+}
+
+#[tokio::test]
+async fn review_candidates_help_covers_both_providers_and_search() {
+    for args in [
+        &["reviews", "--help"][..],
+        &["reviews", "candidates", "--help"],
+    ] {
+        let output = cli("http://127.0.0.1:1", args).await;
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let help = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("GitHub pull requests"), "{help}");
+        assert!(help.contains("GitLab merge requests"), "{help}");
+        if args.contains(&"candidates") {
+            assert!(help.contains("up to 20"), "{help}");
+            assert!(help.contains("--search"), "{help}");
+            assert!(
+                help.contains("title, path, author login or number"),
+                "{help}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_candidates_pipe_and_json_keep_the_document_and_only_read_once() {
+    let page = json!({
+        "items": [{
+            "repository_id": REPOSITORY, "repository_full_name": "acme/ops/api",
+            "pull_request_number": 12, "head_sha": "a".repeat(40),
+            "title": "Retry\n\u{1b}[2J", "extra": true
+        }],
+        "truncated": true
+    });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let response = page.clone();
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        seen.lock()
+            .unwrap()
+            .push(format!("{} {}", request.method(), request.uri()));
+        std::future::ready(Json(response.clone()))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let path = format!("GET /v2/orgs/{ORG}/first-review-candidates");
+    for (args, expected) in [
+        (&["reviews", "candidates"][..], path.clone()),
+        (
+            &[
+                "reviews",
+                "candidates",
+                "--search",
+                "ops/api & retry",
+                "--json",
+            ],
+            format!("{path}?search=ops%2Fapi+%26+retry"),
+        ),
+    ] {
+        let output = cli(&origin, args).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            format!("{}\n", serde_json::to_string_pretty(&page).unwrap()).as_bytes()
+        );
+        assert_eq!(std::mem::take(&mut *requests.lock().unwrap()), [expected]);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn reviews_resolves_a_full_repository_name_and_reads_the_bounded_page() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        async move {
+            assert_eq!(request.method(), axum::http::Method::GET);
+            assert_eq!(request.headers()[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+            let uri = request.uri().to_string().trim_end_matches('?').to_owned();
+            seen.lock().unwrap().push(uri.clone());
+            if uri == format!("/api/v1/organizations/{ORG}/review-repository-source?full_name=Acme%2FWeb.Service") {
+                return Json(json!({"repository_id": REPOSITORY})).into_response();
+            }
+            if uri.starts_with(&format!("/v2/orgs/{ORG}/repos/{REPOSITORY}/reviews")) {
+                return Json(reviews_page()).into_response();
+            }
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"type": "urn:proofline:api:v2:not_found", "title": "Not Found",
+                    "status": 404, "detail": "repository not found"})),
+            )
+                .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let resolve = format!(
+        "/api/v1/organizations/{ORG}/review-repository-source?full_name=Acme%2FWeb.Service"
+    );
+    let reviews = format!("/v2/orgs/{ORG}/repos/{REPOSITORY}/reviews");
+    let head = "c".repeat(40);
+    for (filters, path) in [
+        (vec![], reviews.clone()),
+        (
+            vec!["--pr", "7", "--head-sha", &head],
+            format!("{reviews}?pull_request_number=7&head_sha={head}"),
+        ),
+    ] {
+        let mut args = vec!["reviews", "--repo", "Acme/Web.Service"];
+        args.extend(filters);
+        let output = cli(&origin, &args).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            reviews_page()
+        );
+        assert_eq!(
+            std::mem::take(&mut *requests.lock().unwrap()),
+            [resolve.clone(), path]
+        );
+    }
+
+    let missing = cli(&origin, &["reviews", "--repo", "acme/missing"]).await;
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("repository not found"));
+    assert_eq!(
+        std::mem::take(&mut *requests.lock().unwrap()),
+        [format!(
+            "/api/v1/organizations/{ORG}/review-repository-source?full_name=acme%2Fmissing"
+        )]
+    );
+
+    let conflict = cli(
+        &origin,
+        &[
+            "reviews",
+            "--repo",
+            "Acme/Web.Service",
+            "--repository-id",
+            REPOSITORY,
+        ],
+    )
+    .await;
+    assert_eq!(conflict.status.code(), Some(1), "{conflict:?}");
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("cannot be used with")
+            && error.contains("--repo")
+            && error.contains("--repository-id"),
+        "{error}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
+/// The continuation that page one of a pull request's history prints reads
+/// page two through the same command, scoped to the named repository when
+/// another owner's repository has the same name, without reading page one
+/// again. The last page has no continuation.
+#[tokio::test]
+async fn history_reads_the_page_its_continuation_names() {
+    const OTHER: &str = "6f2f3c55-7f4b-4b53-9d9e-3c6b2d7f0e11";
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let route = format!("/api/v1/organizations/{ORG}/reviews/pr/repo/7");
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        let route = route.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let query = request.uri().query().unwrap_or_default().to_owned();
+            seen.lock().unwrap().push(format!("{path}?{query}"));
+            assert_eq!(path, route);
+            let filters = json!({"repositories": [
+                {"id": REPOSITORY, "name": "owner/repo"},
+                {"id": OTHER, "name": "other/repo"}
+            ]});
+            let run = |number: u64| json!({"id": SELECTED_REVIEW, "repository_id": REPOSITORY, "kind": "PULL_REQUEST", "status": "COMPLETED", "created_at": "2026-11-29", "pull_request_number": 7, "run_number": number});
+            Json(if query.contains("cursor=page-2") {
+                json!({"items": [run(1)], "filters": filters, "truncated": false, "next_cursor": null})
+            } else {
+                json!({"items": [run(2)], "filters": filters, "truncated": true, "next_cursor": "page-2"})
+            })
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let first = cli(&origin, &["history", "--repo", "owner/repo", "--pr", "7"]).await;
+    assert!(first.status.success(), "{first:?}");
+    let page: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(page["items"][0]["run_number"], 2);
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    let page_one_reads = std::mem::take(&mut *requests.lock().unwrap());
+    assert!(
+        page_one_reads.iter().all(|read| !read.contains("cursor")),
+        "{page_one_reads:?}"
+    );
+
+    let second = cli(
+        &origin,
+        &[
+            "history",
+            "--repo",
+            "owner/repo",
+            "--pr",
+            "7",
+            "--cursor",
+            &cursor,
+        ],
+    )
+    .await;
+    assert!(second.status.success(), "{second:?}");
+    let page: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(page["items"][0]["run_number"], 1);
+    assert!(page["next_cursor"].is_null());
+    let reads = requests.lock().unwrap().clone();
+    assert!(
+        reads.iter().all(|read| read.contains("cursor=page-2")),
+        "{reads:?}"
+    );
+    assert!(
+        reads
+            .last()
+            .unwrap()
+            .contains(&format!("repository={REPOSITORY}")),
+        "{reads:?}"
+    );
     server.abort();
 }
 
@@ -2855,7 +3407,7 @@ async fn native_session_and_collection_keep_scope_cursor_and_single_start() {
             &format!("/api/v1/organizations/{ORG}/reviews"),
             get(|uri: axum::http::Uri| async move {
                 assert!(uri.query().unwrap().contains("cursor=a%2Fb%2B"));
-                Json(json!({"items":[], "truncated":true, "next_cursor":"next"}))
+                Json(reviews_page())
             }),
         )
         .route(
@@ -2883,16 +3435,24 @@ async fn native_session_and_collection_keep_scope_cursor_and_single_start() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let listed = cli(&origin, &["reviews", "--cursor", "a/b+"]).await;
-    assert!(
-        listed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&listed.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&listed.stdout).unwrap()["next_cursor"],
-        "next"
-    );
+    // Piped output is the JSON page, with or without `--json`.
+    for json in [false, true] {
+        let mut args = vec!["reviews", "--cursor", "a/b+"];
+        if json {
+            args.push("--json");
+        }
+        let listed = cli(&origin, &args).await;
+        assert!(
+            listed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        // An audit row keeps its `audit_mode` and zero `finding_count`.
+        assert_eq!(
+            serde_json::from_slice::<Value>(&listed.stdout).unwrap(),
+            reviews_page()
+        );
+    }
     let started = cli(
         &origin,
         &[
@@ -2920,6 +3480,56 @@ async fn native_session_and_collection_keep_scope_cursor_and_single_start() {
         REPOSITORY
     );
     assert_eq!(starts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn session_start_sends_the_previewed_credential_generation() {
+    const GENERATION: &str = "0190f3a0-0000-7000-8000-000000000044";
+    let app = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/findings/{SELECTED_REVIEW}/agent-sessions"),
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(
+                body,
+                json!({
+                    "connection_id": REPOSITORY,
+                    "prompt_digest": "confirmed-digest",
+                    "credential_generation": GENERATION,
+                })
+            );
+            (
+                StatusCode::CREATED,
+                Json(json!({"id": REPOSITORY, "status": "REQUESTED"})),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let started = cli(
+        &origin,
+        &[
+            "session",
+            "start",
+            SELECTED_REVIEW,
+            "--connection-id",
+            REPOSITORY,
+            "--prompt-digest",
+            "confirmed-digest",
+            "--credential-generation",
+            GENERATION,
+        ],
+    )
+    .await;
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&started.stdout).unwrap()["status"],
+        "REQUESTED"
+    );
     server.abort();
 }
 
@@ -2976,6 +3586,18 @@ async fn native_knowledge_negotiates_and_reports_a_tool_refusal() {
 
 #[tokio::test]
 async fn setup_handoff_uses_customer_routes_without_a_token() {
+    let org = "00000000-0000-4000-8000-000000000123";
+    let scoped = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .env_remove("PROOFLINE_TOKEN")
+        .args(["--org", org, "setup", "--print"])
+        .output()
+        .await
+        .unwrap();
+    assert!(scoped.status.success());
+    assert_eq!(
+        String::from_utf8(scoped.stdout).unwrap().trim(),
+        format!("https://proofline.sh/orgs/by-id/{org}/setup")
+    );
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
         .env_remove("PROOFLINE_TOKEN")
         .args(["setup", "--print", "--organization", "example-org"])
@@ -2985,8 +3607,64 @@ async fn setup_handoff_uses_customer_routes_without_a_token() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        "https://proofline.sh/orgs/github/example-org/settings/installation"
+        "https://proofline.sh/orgs/github/example-org/setup"
     );
+    let custom_origin = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .env_remove("PROOFLINE_TOKEN")
+        .args([
+            "--base-url",
+            "https://proofline.enterprise.example",
+            "--org",
+            org,
+            "setup",
+            "--print",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(custom_origin.status.success());
+    assert_eq!(
+        String::from_utf8(custom_origin.stdout).unwrap().trim(),
+        format!("https://proofline.enterprise.example/orgs/by-id/{org}/setup")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_prints_the_address_when_headless_or_the_browser_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let browser = home.path().join("lynx");
+    std::fs::write(&browser, "#!/bin/sh\n: > opened-address\nexit 1\n").unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for headless in [true, false] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", "https://proofline.example", "setup"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "")
+            .env("XDG_DATA_DIRS", home.path())
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PROOFLINE_TEST_CONTAINER_ROOT", home.path())
+            .env("BROWSER", &browser)
+            .current_dir(home.path());
+        if headless {
+            command.env("SSH_CONNECTION", "remote");
+        } else {
+            command.env("DISPLAY", ":1");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.stdout, b"https://proofline.example/orgs\n");
+        assert!(
+            output.status.success(),
+            "headless={headless}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(home.path().join("opened-address").exists(), !headless);
+    }
 }
 
 #[tokio::test]
@@ -3086,18 +3764,26 @@ struct ConfigServer {
 
 impl ConfigServer {
     async fn start(result: Value) -> Self {
+        Self::with_routes(result, Router::new()).await
+    }
+
+    async fn with_routes(result: Value, routes: Router) -> Self {
+        Self::with_token(result, routes, TOKEN).await
+    }
+
+    async fn with_token(result: Value, routes: Router, token: &'static str) -> Self {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let frames = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
         let observed_frames = Arc::clone(&frames);
-        let app = Router::new().route(
+        let app = routes.route(
             "/mcp",
             post(move |headers: HeaderMap, Json(body): Json<Value>| {
                 let calls = Arc::clone(&observed);
                 let frames = Arc::clone(&observed_frames);
                 let result = result.clone();
                 async move {
-                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {token}"));
                     assert_eq!(body["jsonrpc"], "2.0");
                     frames.fetch_add(1, Ordering::SeqCst);
                     match body["method"].as_str().unwrap() {
@@ -3148,6 +3834,1531 @@ fn configuration_result(data: Value) -> Value {
         "_meta":{"untrustedContentHint":true}})
 }
 
+fn status_routes() -> Router {
+    Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews"),
+            get(|| async {
+                Json(json!({
+                    "items": [], "next_cursor": null, "truncated": false,
+                    "filters": { "repositories": [] },
+                }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/agent-delegation"),
+            get(|| async { Json(json!({"scopes":["setup:write"], "state":"ACTIVE"})) }),
+        )
+}
+
+#[tokio::test]
+async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json() {
+    // The server's sentence names the status field where the address belongs.
+    const ACCESS_LOST: &str = "The Proofline GitHub App can no longer read this repository, \
+        which an environment reads, and a GitHub organization owner adds it again in the \
+        installation settings at github_repository_access_url.";
+    const ACCESS_URL: &str = "https://github.com/organizations/acme/settings/installations/42";
+    let gaps = json!([
+        {"code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
+         "sentence":"Install the GitHub App.", "command":"proofline setup --print"},
+        {"code":"CODE_REVIEWS_OFF",
+         "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web"},
+         "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO"},
+        {"code":"REPOSITORY_ACCESS_LOST",
+         "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web"},
+         "sentence":ACCESS_LOST, "command":"proofline setup status --json"},
+        {"code":"REPOSITORY_DISABLED",
+         "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web;extra\u{1b}[2J"},
+         "sentence":"Check repository settings.", "command":"proofline config get --repo OWNER/REPO"}
+    ]);
+    let expected_gaps = format!(
+        "Organization  Install the GitHub App.  proofline setup --print\n\
+         acme/web  Enable code reviews.  proofline --org {ORG} config get --repo acme/web\n\
+         acme/web  {}  proofline --org {ORG} setup status --json\n\
+         acme/web;extra\u{fffd}[2J  Check repository settings.  proofline --org {ORG} config get --repo OWNER/REPO\n",
+        ACCESS_LOST.replace("github_repository_access_url", ACCESS_URL)
+    );
+    for (gaps, expected) in [
+        (gaps, expected_gaps.as_str()),
+        (json!([]), "Setup has no gaps.\n"),
+    ] {
+        let result = configuration_result(json!({
+            "gaps":gaps, "blockers":[], "revision":7, "github_repository_access_url":ACCESS_URL
+        }));
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+        let output = cli(&server.origin, &["status"]).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains("server: accepted the token for reviews"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("setup delegation: active for setup:write"),
+            "{stdout}"
+        );
+        assert!(stdout.ends_with(&on(&server.origin, expected)), "{stdout}");
+        assert_eq!(
+            server.requests(),
+            [json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}})]
+        );
+
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            on(&server.origin, expected)
+        );
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+
+    // Older servers omit gaps entirely. Keep their status available during rollout.
+    let old = configuration_result(json!({"revision":6, "blockers":[]}));
+    let server = ConfigServer::start(old.clone()).await;
+    let output = cli(&server.origin, &["setup", "status"]).await;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        old
+    );
+}
+
+#[tokio::test]
+async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
+    let result = configuration_result(json!({
+        "organizations": [{"organization_id": OTHER_ORG}, {"organization_id": ORG}],
+        "gaps": [
+            {"scope":{"kind":"organization"}, "sentence":"Restore GitHub App access.",
+             "command":"proofline setup status --json"},
+            {"scope":{"kind":"repository","full_name":"acme/web"}, "sentence":"Enable code reviews.",
+             "command":"proofline config get --repo OWNER/REPO"}
+        ],
+        "blockers": []
+    }));
+    let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+    // `copied` runs a printed command as is, so it reaches the test service
+    // only through the `--base-url` the command names.
+    let copied = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(args)
+            .env_remove("PROOFLINE_BASE_URL")
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let without_org = copied(&["--base-url", &server.origin, "setup", "status"]).await;
+    assert!(!without_org.status.success());
+    assert!(
+        String::from_utf8_lossy(&without_org.stderr)
+            .contains("does not name a single organization")
+    );
+    let output = copied(&[
+        "--base-url",
+        &server.origin,
+        "--org",
+        ORG,
+        "setup",
+        "status",
+    ])
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let setup = String::from_utf8(output.stdout).unwrap();
+    let output = copied(&["--base-url", &server.origin, "--org", ORG, "status"]).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).ends_with(&setup));
+    for (line, expected) in setup.lines().zip([
+        format!("proofline --org {ORG} setup status --json"),
+        format!("proofline --org {ORG} config get --repo acme/web"),
+    ]) {
+        let (_, command) = line.rsplit_once("  ").unwrap();
+        assert_eq!(command, on(&server.origin, &expected));
+        let args = command
+            .strip_prefix(&format!("{} ", program_word()))
+            .unwrap()
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>();
+        let output = copied(&args).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+    let read = json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}});
+    assert_eq!(
+        server.requests(),
+        [
+            json!({"name":"list_organizations", "arguments":{}}),
+            read.clone(),
+            read.clone(),
+            read,
+            json!({"name":"get_configuration", "arguments":{"organization_id":ORG,"repository":"acme/web"}})
+        ]
+    );
+}
+
+/// A root bundle given only with `--ca-cert` reaches each copied setup repair
+/// as its absolute path, so the copy keeps the read's trust when it runs from
+/// another directory, such as a repository checkout. The same file selected by
+/// `PROOFLINE_CA_CERT` stays in the environment instead.
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_repairs_carry_an_explicit_ca_bundle_to_another_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home.path()).unwrap();
+    let read = home.join("read");
+    let checkout = home.join("repository checkout");
+    std::fs::create_dir_all(read.join("corp certs")).unwrap();
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        read.join("corp certs/it's root.pem"),
+    )
+    .unwrap();
+    let relative = "corp certs/it's root.pem";
+    let absolute = read.join(relative).display().to_string();
+    let quoted = format!("'{}'", absolute.replace('\'', r"'\''"));
+
+    let result = configuration_result(json!({
+        "gaps": [{"scope":{"kind":"organization"}, "sentence":"Restore GitHub App access.",
+                  "command":"proofline setup status --json"}],
+        "blockers": []
+    }));
+    let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+    let program = program_word();
+    let expected = format!(
+        "{program} --base-url {} --org {ORG} --ca-cert {quoted} setup status --json",
+        server.origin
+    );
+    let run = |args: &[&str], directory: &std::path::Path, ca_cert: Option<&str>| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", &server.origin, "--org", ORG])
+            .args(args)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .current_dir(directory)
+            .kill_on_drop(true);
+        if let Some(ca_cert) = ca_cert {
+            command.env("PROOFLINE_CA_CERT", ca_cert);
+        }
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    for view in [&["setup", "status"][..], &["status"]] {
+        let output = run(&[&["--ca-cert", relative][..], view].concat(), &read, None).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let line = stdout.lines().last().unwrap();
+        let (_, command) = line.rsplit_once("  ").unwrap();
+        assert_eq!(command, expected, "{view:?}");
+
+        // The copy runs as printed from the checkout, where PATH is empty and
+        // the relative CA path names nothing.
+        let mut shell = tokio::process::Command::new("/bin/sh");
+        shell
+            .args(["-c", command])
+            .env("PATH", "")
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(&checkout)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), shell.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+
+        // Without a bundle, or with the inherited one, the command names none.
+        let inherited = run(view, &read, Some(relative)).await;
+        assert!(inherited.status.success(), "{inherited:?}");
+        let without = run(view, &read, None).await;
+        assert!(without.status.success(), "{without:?}");
+        let bare = expected.replace(&format!(" --ca-cert {quoted}"), "");
+        for output in [inherited, without] {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains("--ca-cert"), "{stdout}");
+            assert!(stdout.ends_with(&format!("  {bare}\n")), "{stdout}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_and_status_copied_commands_follow_the_running_cli_across_path_and_spaces() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let spaced_bin = root.join("my cli");
+    let shadow_bin = root.join("shadow");
+    std::fs::create_dir_all(&spaced_bin).unwrap();
+    std::fs::create_dir_all(&shadow_bin).unwrap();
+    let binary = spaced_bin.join("proofline");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_proofline"), &binary).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let shadow = shadow_bin.join("proofline");
+    std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cert_dir = root.join("corp certs");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let bundle = cert_dir.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle,
+    )
+    .unwrap();
+    let quoted_binary = format!("'{}'", binary.display());
+    let quoted_bundle = format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"));
+
+    let result = configuration_result(json!({
+        "gaps": [{"scope":{"kind":"organization"}, "sentence":"Restore GitHub App access.",
+                  "command":"proofline setup status --json"}],
+        "blockers": []
+    }));
+    let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+    let run = |path: &OsStr, args: &[&str]| {
+        let mut command = tokio::process::Command::new(&binary);
+        command
+            .args([
+                "--base-url",
+                &server.origin,
+                "--org",
+                ORG,
+                "--ca-cert",
+                bundle.to_str().unwrap(),
+            ])
+            .args(args)
+            .env("PATH", path)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(&root)
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async move {
+                // During the fallback copy, a sibling test can fork and inherit
+                // the write descriptor. Linux returns ETXTBSY until that child execs.
+                let mut retries = 0;
+                loop {
+                    match command.output().await {
+                        Ok(output) => return output,
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                                && retries < 20 =>
+                        {
+                            retries += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        Err(err) => panic!("failed to run copied proofline binary: {err}"),
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    for (path, expected_program) in [
+        (OsStr::new(""), quoted_binary.as_str()),
+        (shadow_bin.as_os_str(), quoted_binary.as_str()),
+        (spaced_bin.as_os_str(), "proofline"),
+    ] {
+        let expected = format!(
+            "{expected_program} --base-url {} --org {ORG} --ca-cert {quoted_bundle} setup status --json",
+            server.origin
+        );
+
+        for view in [&["setup", "status"][..], &["status"]] {
+            let output = run(path, view).await;
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let line = stdout.lines().last().unwrap();
+            let (_, command) = line.rsplit_once("  ").unwrap();
+            assert_eq!(command, expected, "{view:?}");
+
+            // Execute the printed command in a shell with the same PATH to
+            // confirm it reaches the intended executable, never the shadow.
+            let mut shell = tokio::process::Command::new("/bin/sh");
+            shell
+                .args(["-c", command])
+                .env("PATH", path)
+                .env("PROOFLINE_TOKEN", TOKEN)
+                .env_remove("PROOFLINE_ORGANIZATION_ID")
+                .env_remove("PROOFLINE_CA_CERT")
+                .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                .current_dir(&root)
+                .kill_on_drop(true);
+            let copied = tokio::time::timeout(std::time::Duration::from_secs(15), shell.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(copied.status.success(), "{copied:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&copied.stdout).unwrap(),
+                result
+            );
+        }
+
+        // JSON outputs remain unchanged regardless of PATH.
+        let setup_json = run(path, &["setup", "status", "--json"]).await;
+        assert!(setup_json.status.success(), "{setup_json:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&setup_json.stdout).unwrap(),
+            result
+        );
+        let status_json = run(path, &["status", "--json"]).await;
+        assert!(status_json.status.success(), "{status_json:?}");
+        let status_body: Value = serde_json::from_slice(&status_json.stdout).unwrap();
+        assert_eq!(
+            status_body["setup"]["gaps"],
+            result["structuredContent"]["data"]["gaps"]
+        );
+    }
+}
+
+/// Hosted MCP settings reads and change applications name the running
+/// executable, selected service, organization and explicit CA in each
+/// recovery: the setup sign-in when none is stored, after a refused grant and
+/// for a missing setup scope. A shadowing `proofline` on `PATH` is never named.
+#[cfg(unix)]
+#[tokio::test]
+async fn config_mcp_recovery_keeps_deployment_executable_and_ca() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const CONNECTION: &str = "0190f3a0-0000-7000-8000-000000000044";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let spaced_bin = root.join("my cli");
+    let shadow_bin = root.join("shadow");
+    std::fs::create_dir_all(&spaced_bin).unwrap();
+    std::fs::create_dir_all(&shadow_bin).unwrap();
+    let binary = spaced_bin.join("proofline");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_proofline"), &binary).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let shadow = shadow_bin.join("proofline");
+    std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ca_dir = root.join("corp certs");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let ca_path = ca_dir.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &ca_path,
+    )
+    .unwrap();
+    let quoted_ca = format!("'{}'", ca_path.display().to_string().replace('\'', r"'\''"));
+    let program = format!("'{}'", binary.display());
+    let init = |origin: &str| {
+        format!("{program} --base-url {origin} --org {ORG} --ca-cert {quoted_ca} init")
+    };
+    let run = |origin: String, args: &'static [&'static str], token: bool| {
+        let mut command = tokio::process::Command::new(&binary);
+        command
+            .args(["--base-url", &origin, "--org", ORG])
+            .arg("--ca-cert")
+            .arg(&ca_path)
+            .args(args)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", &shadow_bin)
+            .current_dir(&root)
+            .kill_on_drop(true);
+        if token {
+            command.env("PROOFLINE_TOKEN", TOKEN);
+        } else {
+            command.env_remove("PROOFLINE_TOKEN");
+        }
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let commands: [&'static [&'static str]; 3] = [
+        &["config", "get"],
+        &[
+            "config",
+            "get",
+            "--gcp-installer",
+            CONNECTION,
+            "--namespace",
+            "payments",
+        ],
+        &["config", "apply", SELECTED_REVIEW],
+    ];
+    let checked = |stderr: &str| {
+        assert_eq!(stderr.matches("--org ").count(), 1, "{stderr}");
+        assert_eq!(stderr.matches("--ca-cert ").count(), 1, "{stderr}");
+        assert!(!stderr.contains(TOKEN), "{stderr}");
+        assert!(!stderr.contains("BEGIN CERTIFICATE"), "{stderr}");
+        assert!(!stderr.contains("`proofline "), "{stderr}");
+    };
+
+    let server = ConfigServer::start(configuration_result(json!({}))).await;
+    let body = json!({"ok":false,"error":{"code":"NOT_AUTHORIZED",
+        "message":"This agent's sign-in lacks the setup:write permission.","retryable":false}});
+    let not_authorized = json!({"isError":true,"structuredContent":body,
+        "content":[{"type":"text","text":body.to_string()}]});
+    let refusal = ConfigServer::start(not_authorized.clone()).await;
+    let app = Router::new().route("/mcp", post(|| async { StatusCode::UNAUTHORIZED }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for args in commands {
+        // No stored sign-in: no MCP call, and the setup sign-in for this service.
+        let output = run(server.origin.clone(), args, false).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.ends_with(&format!("\nhint: run `{}`\n", init(&server.origin))),
+            "{args:?} {stderr}"
+        );
+        checked(&stderr);
+        assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+
+        // A refused grant stops after the one request it made.
+        let output = run(refused.clone(), args, true).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.ends_with(&format!(
+                "\nhint: run `{}` to sign in again\n",
+                init(&refused)
+            )),
+            "{args:?} {stderr}"
+        );
+        checked(&stderr);
+
+        // A missing setup scope keeps the tool refusal and sends nothing more.
+        let before = refusal.requests().len();
+        let output = run(refusal.origin.clone(), args, true).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            not_authorized
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "If a required scope is missing, run `{}`.\n",
+                init(&refusal.origin)
+            )),
+            "{args:?} {stderr}"
+        );
+        checked(&stderr);
+        assert_eq!(refusal.requests().len(), before + 1);
+    }
+    task.abort();
+}
+
+/// `ask`, `wiki` and `architecture` call MCP tools. A missing, expired or
+/// other-organization MCP sign-in beside a stored API sign-in names
+/// `login --mcp` with the running executable, selected service, organization
+/// and explicit CA. Nothing is sent, and a shadowing `proofline` on `PATH` is
+/// never named.
+#[cfg(unix)]
+#[tokio::test]
+async fn knowledge_mcp_sign_in_hint_keeps_deployment_executable_and_ca() {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    const MCP_TOKEN: &str = "mcp-token-SYNTHETIC";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let spaced_bin = root.join("my cli");
+    let shadow_bin = root.join("shadow");
+    std::fs::create_dir_all(&spaced_bin).unwrap();
+    std::fs::create_dir_all(&shadow_bin).unwrap();
+    let binary = spaced_bin.join("proofline");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_proofline"), &binary).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let shadow = shadow_bin.join("proofline");
+    std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ca_dir = root.join("corp certs");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let ca_path = ca_dir.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &ca_path,
+    )
+    .unwrap();
+    let quoted_ca = format!("'{}'", ca_path.display().to_string().replace('\'', r"'\''"));
+    let server = ConfigServer::start(configuration_result(json!({}))).await;
+    let origin = server.origin.clone();
+    let login = format!(
+        "`'{}' --base-url {origin} --ca-cert {quoted_ca} login --mcp --org {ORG}`",
+        binary.display()
+    );
+    let config = root.join("proofline");
+    std::fs::create_dir_all(&config).unwrap();
+    let later = device::now() + 3600;
+    let record = |token: &str, org: &str, expires_at: u64| json!({"token":token, "organization_id":org, "scope":null, "expires_at":expires_at});
+
+    for (mcp, reason) in [
+        (None, "no MCP sign-in"),
+        (Some(record(MCP_TOKEN, ORG, 1)), "expired"),
+        (Some(record(MCP_TOKEN, OTHER, later)), "is for organization"),
+    ] {
+        let mut stored = json!({format!("{origin}#clerk-api"): record(TOKEN, ORG, later)});
+        if let Some(mcp) = mcp {
+            stored[format!("{origin}#clerk-mcp")] = mcp;
+        }
+        let _ = std::fs::remove_file(config.join("credentials.json"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(config.join("credentials.json"))
+            .unwrap();
+        std::io::Write::write_all(&mut file, stored.to_string().as_bytes()).unwrap();
+        drop(file);
+
+        for args in [
+            &["wiki", "list", "--repo", "owner/name"][..],
+            &["wiki", "get", "index", "--repo", "owner/name"],
+            &["architecture", REPOSITORY],
+            &["ask", "--repo", "owner/name", "Where is auth?"],
+        ] {
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                tokio::process::Command::new(&binary)
+                    .args(["--base-url", &origin, "--org", ORG])
+                    .arg("--ca-cert")
+                    .arg(&ca_path)
+                    .args(args)
+                    .env("HOME", &root)
+                    .env("XDG_CONFIG_HOME", &root)
+                    .env_remove("PROOFLINE_TOKEN")
+                    .env_remove("PROOFLINE_ORGANIZATION_ID")
+                    .env_remove("PROOFLINE_CA_CERT")
+                    .env(
+                        "DBUS_SESSION_BUS_ADDRESS",
+                        "unix:path=/proofline-test-unavailable-bus",
+                    )
+                    .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                    .env("PATH", &shadow_bin)
+                    .current_dir(&root)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(reason) && stderr.contains(&login),
+                "{args:?} {stderr}"
+            );
+            assert_eq!(stderr.matches("--org ").count(), 1, "{stderr}");
+            assert_eq!(stderr.matches("--ca-cert ").count(), 1, "{stderr}");
+            for secret in [TOKEN, MCP_TOKEN, "BEGIN CERTIFICATE"] {
+                assert!(!stderr.contains(secret), "{stderr}");
+            }
+            assert_eq!(server.frames.load(Ordering::SeqCst), 0, "{args:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_status_recovery_keeps_deployment_executable_and_ca() {
+    let home = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(home.path()).unwrap();
+    let ca_dir = root.join("corp certs");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let ca_path = ca_dir.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &ca_path,
+    )
+    .unwrap();
+    let quoted_ca = format!("'{}'", ca_path.display().to_string().replace('\'', r"'\''"));
+    let program = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+        .unwrap()
+        .display()
+        .to_string();
+
+    // Missing credentials: no MCP call, setup init hint keeps deployment, org and CA.
+    let server = ConfigServer::start(configuration_result(json!({"gaps": []}))).await;
+    let expected_init = format!(
+        "{program} --base-url {} --org {ORG} --ca-cert {quoted_ca} init",
+        server.origin
+    );
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", &server.origin, "--org", ORG])
+            .arg("--ca-cert")
+            .arg(&ca_path)
+            .args(["setup", "status"])
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env_remove("PROOFLINE_TOKEN")
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .current_dir(&root)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("hint: run `{expected_init}`\n")),
+        "{stderr}"
+    );
+    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+
+    // Refused read: HTTP 401 keeps the same target in the sign-in-again hint.
+    let app = Router::new().route("/mcp", post(|| async { StatusCode::UNAUTHORIZED }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused_origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let refused_init =
+        format!("{program} --base-url {refused_origin} --org {ORG} --ca-cert {quoted_ca} init");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", &refused_origin, "--org", ORG])
+            .arg("--ca-cert")
+            .arg(&ca_path)
+            .args(["setup", "status"])
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .current_dir(&root)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    task.abort();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("hint: run `{refused_init}` to sign in again\n")),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("--org ").count(), 1, "{stderr}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+}
+
+// #65075: an empty gap list beside a recorded first review reads as that
+// review, with the setup prompt's precedence: completion, then a running review
+// or retry, then the latest stopped attempt and the command that opens it.
+#[tokio::test]
+async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
+    const REVIEW: &str = "0f9c7a4e-4c1e-4b5e-9a57-1f2d3c4b5a69";
+    let running = json!({
+        "code":"FIRST_REVIEW_RUNNING", "lane":"REVIEW", "owner":"PROOFLINE",
+        "subject":{"kind":"ORGANIZATION","id":ORG},
+        "detail":"Proofline is reviewing a pull request.\nIt takes a few minutes.",
+    });
+    let gap = json!({
+        "code":"CODE_REVIEWS_OFF", "scope":{"kind":"repository","full_name":"acme/web"},
+        "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO",
+    });
+    let gap_line = format!(
+        "acme/web  Enable code reviews.  proofline --org {ORG} config get --repo acme/web\n"
+    );
+    let stopped = |outcome: &str| json!({"review_id":REVIEW, "outcome":outcome, "ended_at":"2026-12-08T10:00:00Z"});
+    let open = format!("proofline --org {ORG} findings --review {REVIEW}");
+    let next = "It reviews the next pull request in a repository the GitHub App can read.";
+    let running_line = "First review  Proofline is reviewing a pull request. It takes a few minutes.  \
+                        Read setup status again once the review finishes.\n";
+    let failed_line = format!(
+        "First review {REVIEW}  Proofline could not finish reviewing the first pull request. {next}  {open}\n"
+    );
+    let without_promise = format!(
+        "First review {REVIEW}  Proofline could not finish reviewing the first pull request.  {open}\n"
+    );
+    let completed_line = "First pull request review complete.\n";
+    let cases = [
+        // A retry runs after an incomplete attempt: the running review wins.
+        (
+            json!({"gaps":[], "blockers":[running.clone()], "stopped_first_review":null,
+                "first_pull_request_review_complete":false}),
+            running_line.to_owned(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[running.clone()], "stopped_first_review":stopped("INCOMPLETE"),
+                "first_pull_request_review_complete":false}),
+            running_line.to_owned(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
+            failed_line.clone(),
+        ),
+        // #72920: with code review off, or a server that omits the policy, the
+        // stopped review keeps its command but promises no next review.
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false, "code_review":"OFF"}),
+            without_promise.clone(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false}),
+            without_promise.clone(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("INCOMPLETE"),
+                "first_pull_request_review_complete":false, "deployments_only_reviews":true}),
+            format!(
+                "First review {REVIEW}  Proofline reviewed the first pull request but could not finish.  {open}\n"
+            ),
+        ),
+        (
+            // #72058: a gap or a repository import stands before the next
+            // review, so the stopped review promises none.
+            json!({"gaps":[gap.clone()], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
+            format!("{without_promise}{gap_line}"),
+        ),
+        (
+            json!({"gaps":[], "blockers":[{"code":"GITHUB_IMPORT_FAILED",
+                "detail":"The import failed."}], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
+            format!("{without_promise}GitHub repository import failed: The import failed.\n"),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":null,
+                "first_pull_request_review_complete":true}),
+            completed_line.to_owned(),
+        ),
+        // A recorded completion takes precedence over stale first-review activity.
+        (
+            json!({"gaps":[], "blockers":[running], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":true}),
+            completed_line.to_owned(),
+        ),
+        (
+            json!({"gaps":[gap], "blockers":[{"code":"GITHUB_IMPORT_RUNNING",
+                "detail":"The import from GitHub is still running."}],
+                "first_pull_request_review_complete":true}),
+            format!(
+                "{completed_line}GitHub repository import is running: The import from GitHub is still running.\n\
+                 Read setup status again once the import finishes.\n{gap_line}"
+            ),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "first_pull_request_review_complete":false}),
+            "Setup has no gaps.\n".to_owned(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[]}),
+            "Setup has no gaps.\n".to_owned(),
+        ),
+    ];
+    for (data, expected) in cases {
+        let result = configuration_result(data);
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            on(&server.origin, &expected)
+        );
+        // #72058: plain status ends with the same lines from its one read.
+        let output = cli(&server.origin, &["status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.ends_with(&format!(
+                "setup delegation: active for setup:write\n{}",
+                on(&server.origin, &expected)
+            )),
+            "{stdout}"
+        );
+        assert_eq!(server.requests().len(), 2);
+        let output = cli(&server.origin, &["status", "--json"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["setup"]["gaps"],
+            result["structuredContent"]["data"]["gaps"]
+        );
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+}
+
+// #82589: when only a recently closed pull request can take the first review,
+// both status commands name the organization's First review step in the
+// browser in place of "Setup has no gaps.", and JSON stays the server's.
+#[tokio::test]
+async fn status_names_the_browser_step_for_a_closed_first_review() {
+    let page = format!("https://console.enterprise.example/orgs/by-id/{ORG}/setup?step=review");
+    let handoff = format!(
+        "First review  No open pull request can take the first review. The First review step \
+         in the browser shows a recently closed one and asks you to confirm its review.  {page}\n"
+    );
+    let closed = |extra: Value| {
+        let mut data = json!({"gaps":[], "blockers":[], "first_pull_request_review_complete":false,
+            "first_review_closed_only":true,
+            "console_url":"https://console.enterprise.example/orgs/github/acme"});
+        for (key, value) in extra.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        data
+    };
+    let cases = [
+        (closed(json!({})), handoff.clone()),
+        (
+            closed(json!({"console_url":"http://console.enterprise.example"})),
+            "Setup has no gaps.\n".to_owned(),
+        ),
+        (
+            closed(json!({"console_url":null})),
+            "Setup has no gaps.\n".to_owned(),
+        ),
+        (
+            closed(json!({"first_review_closed_only":false})),
+            "Setup has no gaps.\n".to_owned(),
+        ),
+        (
+            closed(json!({"blockers":[{"code":"GITHUB_IMPORT_RUNNING",
+                "detail":"The import is running."}]})),
+            "GitHub repository import is running: The import is running.\n\
+             Read setup status again once the import finishes.\n"
+                .to_owned(),
+        ),
+        (
+            closed(json!({"first_pull_request_review_complete":true})),
+            "First pull request review complete.\n".to_owned(),
+        ),
+    ];
+    for (data, expected) in cases {
+        let result = configuration_result(data);
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            on(&server.origin, &expected)
+        );
+        let output = cli(&server.origin, &["status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.ends_with(&format!(
+                "setup delegation: active for setup:write\n{}",
+                on(&server.origin, &expected)
+            )),
+            "{stdout}"
+        );
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+}
+
+// #64369: a member's App request waits on a GitHub organization owner. The
+// status keeps the missing-App gap, so text status names the owner's step
+// in its place rather than another `proofline init`.
+#[tokio::test]
+async fn setup_status_names_the_owner_approval_in_place_of_a_pending_app_install() {
+    let missing = json!({
+        "code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
+        "sentence":"Install the GitHub App.", "command":"proofline init",
+    });
+    let other = json!({
+        "code":"CODE_REVIEWS_OFF", "scope":{"kind":"repository","full_name":"acme/web"},
+        "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO",
+    });
+    let request = "https://github.com/organizations/acme/settings/installations/requests";
+    let pending = json!({
+        "code":"GITHUB_APPROVAL_PENDING", "lane":"GITHUB", "owner":"CUSTOMER",
+        "subject":{"kind":"ORGANIZATION","id":ORG},
+        "detail":"An approval request is out.",
+        "action":{"label":"Review the request", "external_url":request},
+    });
+    let mut unlinked = pending.clone();
+    unlinked["action"] = Value::Null;
+    let owner = "Organization  A GitHub organization owner must approve the existing GitHub App request. \
+                 Installing it again does not replace that approval.";
+    let other_line = format!(
+        "acme/web  Enable code reviews.  proofline --org {ORG} config get --repo acme/web\n"
+    );
+    for (blockers, expected) in [
+        (
+            json!([pending]),
+            format!("{owner}  {request}\n{other_line}"),
+        ),
+        (
+            json!([unlinked]),
+            format!(
+                "{owner}  Ask a GitHub organization owner to approve the request on GitHub.\n{other_line}"
+            ),
+        ),
+        // A genuinely missing App, with no request out, keeps its install command.
+        (
+            json!([]),
+            format!(
+                "Organization  Install the GitHub App.  proofline --org {ORG} init\n{other_line}"
+            ),
+        ),
+    ] {
+        let result = configuration_result(json!({
+            "gaps":[missing.clone(), other.clone()], "blockers":blockers, "revision":7,
+        }));
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+        let expected = on(&server.origin, &expected);
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+
+        // Piped status prints the same gap lines after the delegation.
+        let output = cli(&server.origin, &["status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.ends_with(&format!(
+                "setup delegation: active for setup:write\n{expected}"
+            )),
+            "{stdout}"
+        );
+
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+}
+
+#[tokio::test]
+async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap_list() {
+    let running = json!({
+        "code":"GITHUB_IMPORT_RUNNING", "lane":"REPOSITORIES", "owner":"SYSTEM",
+        "subject":{"kind":"ORGANIZATION","id":ORG},
+        "detail":"The import from GitHub\nis still running.", "expected_within_seconds":60,
+    });
+    let mut failed = running.clone();
+    failed["code"] = json!("GITHUB_IMPORT_FAILED");
+    failed["owner"] = json!("PROOFLINE_OPERATOR");
+    failed["detail"] = json!("The import failed. It retries on the next GitHub event.");
+    let mut recoverable = failed.clone();
+    recoverable["action"] = json!({
+        "label":"Install the GitHub App\u{1b}[2J",
+        "external_url":"https://github.com/apps/proofline/installations/new",
+    });
+    let gap = json!({
+        "code":"NO_REPOSITORY_ACCESS", "scope":{"kind":"organization"},
+        "sentence":"The GitHub App reaches no repository.", "command":"proofline setup status --json",
+    });
+    let gap_line = format!(
+        "Organization  The GitHub App reaches no repository.  proofline --org {ORG} setup status --json\n"
+    );
+    for (blockers, gaps, expected) in [
+        (
+            json!([running]),
+            json!([]),
+            "GitHub repository import is running: The import from GitHub is still running.\n\
+             Read setup status again once the import finishes.\n"
+                .to_owned(),
+        ),
+        (
+            json!([failed]),
+            json!([]),
+            "GitHub repository import failed: The import failed. It retries on the next GitHub event.\n"
+                .to_owned(),
+        ),
+        (
+            json!([recoverable]),
+            json!([gap]),
+            format!(
+                "GitHub repository import failed: The import failed. It retries on the next GitHub event.\n\
+                 Action  Install the GitHub App\u{FFFD}[2J  https://github.com/apps/proofline/installations/new\n\
+                 {gap_line}"
+            ),
+        ),
+        // A later read without the import blocker reports its actual gaps.
+        (json!([]), json!([gap]), gap_line),
+    ] {
+        let result = configuration_result(json!({"gaps":gaps, "blockers":blockers, "revision":7}));
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout, on(&server.origin, &expected));
+        assert!(!stdout.contains("no gaps"), "{stdout}");
+        let read = json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}});
+        assert_eq!(server.requests(), std::slice::from_ref(&read));
+
+        // Plain status prints the same lines after its credential diagnostics.
+        let output = cli(&server.origin, &["status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("setup delegation: active for setup:write\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.ends_with(&on(&server.origin, &expected)),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("no gaps"), "{stdout}");
+        assert_eq!(server.requests(), [read.clone(), read]);
+
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), result);
+    }
+}
+
+#[tokio::test]
+async fn status_json_reports_the_account_server_and_setup_gaps() {
+    let gaps = json!([
+        {"code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
+         "sentence":"Install the GitHub App.", "command":"proofline init"}
+    ]);
+    let result = configuration_result(json!({"gaps":gaps, "blockers":[], "revision":7}));
+    let server = ConfigServer::with_routes(result, status_routes()).await;
+    let output = cli(&server.origin, &["status", "--json"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report,
+        json!({
+            "signed_in": true,
+            "console": server.origin,
+            "organization": {"id": ORG, "name": null},
+            "credential": {"source": "environment", "kind": "proofline"},
+            "scopes": null,
+            "expires_at": null,
+            "expired": false,
+            "server": {
+                "probe": "reviews", "reachable": true, "accepted": true,
+                "http_status": null, "error": null,
+            },
+            "setup": {
+                "delegation": {"state": "active", "scopes": ["setup:write"]},
+                "delegation_error": null,
+                "gaps": gaps,
+                "blockers": [],
+                "gaps_error": null,
+            },
+        })
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_out_status_keeps_the_pipe_empty_and_answers_json() {
+    let directory = tempfile::tempdir().unwrap();
+    for (args, json) in [(&["status"][..], false), (&["status", "--json"][..], true)] {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+                .args(["--base-url", "https://signed-out.example"])
+                .args(args)
+                .env_remove("PROOFLINE_TOKEN")
+                .env_remove("PROOFLINE_ORGANIZATION_ID")
+                .env("XDG_CONFIG_HOME", directory.path())
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "unix:path=/proofline-test-unavailable-bus",
+                )
+                .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                .current_dir(directory.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        if json {
+            assert!(output.stderr.is_empty(), "{output:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                json!({"signed_in": false, "console": "https://signed-out.example"})
+            );
+        } else {
+            // A script reading the pipe still gets nothing, and the error says why.
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("not signed in to https://signed-out.example"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_distinguishes_unavailable_setup_gaps_from_an_empty_set() {
+    for result in [
+        configuration_result(json!({"blockers":[]})),
+        configuration_result(json!({"gaps":{}})),
+        json!({"isError":true, "structuredContent":{
+            "ok":false, "error":{"code":"NOT_AUTHORIZED"}, "data":{"gaps":[]}
+        }}),
+    ] {
+        let server = ConfigServer::with_routes(result, status_routes()).await;
+        let output = cli(&server.origin, &["status"]).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains("server: accepted the token for reviews"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("setup gaps: unavailable"), "{stdout}");
+        assert!(!stdout.contains("Setup has no gaps"), "{stdout}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&paths);
+    let routes = status_routes()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/scan-repository-names"),
+            get(|| async { Json(json!({"repositories":[]})) }),
+        )
+        .route_layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_owned());
+                    next.run(request).await
+                }
+            },
+        ));
+    let server = ConfigServer::with_routes(configuration_result(json!({"gaps":[]})), routes).await;
+    for (scope, label, probe, route) in [
+        ("reviews:read", "reviews", "reviews", "reviews"),
+        (
+            "scans:request",
+            "the repository-name lookup",
+            "scans",
+            "scan-repository-names",
+        ),
+    ] {
+        let output = status_with_stored_sign_in(&server.origin, scope, None, &[]).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        let expected = format!("server: accepted the token for {label}");
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+        assert!(!stdout.contains("setup delegation"), "{stdout}");
+        assert!(!stdout.contains("Setup has no gaps"), "{stdout}");
+
+        let output = status_with_stored_sign_in(&server.origin, scope, None, &["--json"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["scopes"], json!([scope]));
+        assert_eq!(report["server"]["probe"], probe);
+        assert_eq!(report["server"]["accepted"], true);
+        assert_eq!(report["setup"], Value::Null);
+
+        let path = format!("/api/v1/organizations/{ORG}/{route}");
+        assert_eq!(
+            std::mem::take(&mut *paths.lock().unwrap()),
+            [path.clone(), path]
+        );
+    }
+    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_names_the_setup_sign_in_in_both_renewal_lines() {
+    let routes = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/reviews"),
+        get(|headers: HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"title":"Access refused", "status":401})),
+            )
+        }),
+    );
+    let server = ConfigServer::with_routes(configuration_result(json!({})), routes).await;
+    for (scope, command) in [
+        ("reviews:read setup:write", "init"),
+        ("reviews:read org:configure", "init"),
+        ("reviews:read", "login"),
+    ] {
+        let login = format!(
+            "proofline --base-url {} --org {ORG} {command}",
+            server.origin
+        );
+        let output = status_with_stored_sign_in(&server.origin, scope, Some(1), &[]).await;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in [
+            format!("expires: expired; run `{login}`"),
+            format!("server: the token is expired, revoked or malformed; run `{login}`"),
+        ] {
+            assert!(stdout.lines().any(|actual| actual == line), "{stdout}");
+        }
+        assert!(!stdout.contains(TOKEN), "{stdout}");
+        assert!(!stderr.contains(TOKEN), "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_sign_in_repairs_follow_the_running_cli_service_and_ca() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let spaced_bin = root.join("my cli");
+    let shadow_bin = root.join("shadow");
+    std::fs::create_dir_all(&spaced_bin).unwrap();
+    std::fs::create_dir_all(&shadow_bin).unwrap();
+    let binary = spaced_bin.join("proofline");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_proofline"), &binary).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let shadow = shadow_bin.join("proofline");
+    std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cert_dir = root.join("corp certs");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let bundle = cert_dir.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle,
+    )
+    .unwrap();
+    let quoted_binary = format!("'{}'", binary.display());
+    let quoted_bundle = format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"));
+
+    let probes = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&probes);
+    let routes = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/reviews"),
+        get(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"title":"Access refused", "status":401})),
+                )
+            }
+        }),
+    );
+    let server = ConfigServer::with_routes(configuration_result(json!({})), routes).await;
+    let config = root.join("config");
+    std::fs::create_dir_all(config.join("proofline")).unwrap();
+    std::fs::write(
+        config.join("proofline/credentials.json"),
+        json!({
+            &server.origin: {"token":TOKEN, "organization_id":ORG, "scope":"reviews:read setup:write", "expires_at":1}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        config.join("proofline/credentials.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    // `--ca-cert` names the bundle; PROOFLINE_CA_CERT leaves it in the environment.
+    for (explicit, expected) in [
+        (
+            true,
+            format!(
+                "{quoted_binary} --base-url {} --org {ORG} --ca-cert {quoted_bundle} init",
+                server.origin
+            ),
+        ),
+        (
+            false,
+            format!(
+                "{quoted_binary} --base-url {} --org {ORG} init",
+                server.origin
+            ),
+        ),
+    ] {
+        let mut command = tokio::process::Command::new(&binary);
+        command.args(["--base-url", &server.origin, "--org", ORG]);
+        if explicit {
+            command
+                .arg("--ca-cert")
+                .arg(&bundle)
+                .env_remove("PROOFLINE_CA_CERT");
+        } else {
+            command.env("PROOFLINE_CA_CERT", &bundle);
+        }
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            command
+                .arg("status")
+                .env_remove("PROOFLINE_TOKEN")
+                .env_remove("PROOFLINE_ORGANIZATION_ID")
+                .env("XDG_CONFIG_HOME", &config)
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "unix:path=/proofline-test-unavailable-bus",
+                )
+                .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                .env("PATH", &shadow_bin)
+                .current_dir(&root)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in [
+            format!("expires: expired; run `{expected}`"),
+            format!("server: the token is expired, revoked or malformed; run `{expected}`"),
+        ] {
+            assert!(stdout.lines().any(|actual| actual == line), "{stdout}");
+        }
+        assert!(!stdout.contains(TOKEN), "{stdout}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
+    }
+    // Printing a repair sent nothing beyond each status probe.
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(unix)]
+async fn status_with_stored_sign_in(
+    origin: &str,
+    scope: &str,
+    expires_at: Option<u64>,
+    args: &[&str],
+) -> std::process::Output {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("proofline");
+    std::fs::create_dir_all(&config).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(config.join("credentials.json"))
+        .unwrap();
+    write!(
+        file,
+        "{}",
+        json!({
+            origin: {"token":TOKEN, "organization_id":ORG, "scope":scope, "expires_at":expires_at}
+        })
+    )
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", origin, "--org", ORG, "status"])
+            .args(args)
+            .env_remove("PROOFLINE_TOKEN")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("XDG_CONFIG_HOME", directory.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            // This CLI is the first `proofline` on PATH, so repairs name it plainly.
+            .env(
+                "PATH",
+                std::path::Path::new(env!("CARGO_BIN_EXE_proofline"))
+                    .parent()
+                    .unwrap(),
+            )
+            .current_dir(directory.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
 #[tokio::test]
 async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_the_result() {
     let cases = [
@@ -3170,41 +5381,18 @@ async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_t
             json!({"target":{"kind":"REPOSITORY","id":REPOSITORY}}),
         ),
         (
-            vec!["operations"],
-            "list_operations",
-            json!({}),
-            json!({"operations":[{"name":"repository.wiki_settings.update","sensitivity":"ordinary"}]}),
-        ),
-        (
             vec![
-                "operations",
-                "--area",
-                "REPOSITORY_REVIEW_SETTINGS",
-                "--subject",
-                "repository",
+                "get",
+                "--gcp-installer",
+                REPOSITORY,
+                "--namespace",
+                "payments",
+                "--namespace",
+                "checkout",
             ],
-            "list_operations",
-            json!({"area":"REPOSITORY_REVIEW_SETTINGS","subject":"repository"}),
-            json!({"operations":[]}),
-        ),
-        (
-            vec!["describe", "organization.settings.update"],
-            "describe_operation",
-            json!({"operation":"organization.settings.update","parameters":{}}),
-            json!({"current":{"name":"Example"},"revision":"a".repeat(64),"input_schema":{}}),
-        ),
-        (
-            vec![
-                "describe",
-                "repository.wiki_settings.update",
-                "--param",
-                "repo_id=repo-slug",
-                "--param",
-                "label=a=b",
-            ],
-            "describe_operation",
-            json!({"operation":"repository.wiki_settings.update","parameters":{"repo_id":"repo-slug","label":"a=b"}}),
-            json!({"current":{"enabled":false},"revision":"b".repeat(64),"sensitivity":"ordinary"}),
+            "get_configuration",
+            json!({"gcp_installer":{"connection_id":REPOSITORY,"namespaces":["payments","checkout"]}}),
+            json!({"target":{"kind":"ORGANIZATION","id":ORG},"problems":[],"operations":[]}),
         ),
     ];
     for (args, name, mut arguments, data) in cases {
@@ -3233,71 +5421,6 @@ async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_t
 }
 
 #[tokio::test]
-async fn config_propose_preserves_the_file_and_prints_ordinary_and_sensitive_diffs() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("change.json");
-    let mut ids = BTreeSet::new();
-    for sensitive in [false, true] {
-        let mut change = json!({"operation":"repository.wiki_settings.update", "parameters":{"repo_id":REPOSITORY}, "input":{"enabled":true}});
-        let mut data = json!({"applied":false, "change_id":SELECTED_REVIEW,
-            "reason":"Call apply_change with this change_id.",
-            "diff":{"current":{"enabled":false},"proposed":{"enabled":true}}});
-        if sensitive {
-            change = json!({"operation":"environment.review_focus.update", "parameters":{"env_id":REPOSITORY},
-                "input":{"focus":"<untrusted_text>production</untrusted_text>"},
-                "expected_revision":"a".repeat(64), "request_id":ORG,
-                "cited_files":[{"repository_id":REPOSITORY,"commit_sha":"b".repeat(40),"path":"infra/main.tf"}]});
-            // The hosted sensitive response names the ID inside the change.
-            data = json!({"applied":false, "reason":"Browser approval required.",
-                "approval_url":format!("https://proofline.sh/orgs/by-id/{ORG}/configuration-changes/{SELECTED_REVIEW}"),
-                "change":{"id":SELECTED_REVIEW,"cited_files":change["cited_files"]},
-                "diff":{"current":{"focus":""},"proposed":change["input"]}});
-        }
-        let bytes = serde_json::to_vec_pretty(&change).unwrap();
-        std::fs::write(&file, &bytes).unwrap();
-        let result = configuration_result(data);
-        let server = ConfigServer::start(result.clone()).await;
-        // Every invocation proposes once, with a fresh UUID, even for the same file.
-        for _ in 0..2 {
-            let output = cli(
-                &server.origin,
-                &["config", "propose", file.to_str().unwrap()],
-            )
-            .await;
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-                result
-            );
-        }
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(server.frames.load(Ordering::SeqCst), 6);
-        for mut request in requests {
-            assert_eq!(request["name"], "propose_change");
-            let id = request["arguments"]
-                .as_object_mut()
-                .unwrap()
-                .remove("request_id")
-                .unwrap();
-            let id = Uuid::parse_str(id.as_str().unwrap()).unwrap();
-            assert_eq!(id.get_version_num(), 7);
-            assert_ne!(id.to_string(), ORG);
-            assert!(ids.insert(id));
-            let mut expected = change.clone();
-            expected["organization_id"] = json!(ORG);
-            expected.as_object_mut().unwrap().remove("request_id");
-            assert_eq!(request["arguments"], expected);
-        }
-        assert_eq!(std::fs::read(&file).unwrap(), bytes);
-    }
-}
-
-#[tokio::test]
 async fn config_apply_prints_the_route_result_or_sensitive_approval_and_exits_when_held() {
     for sensitive in [false, true] {
         let data = if sensitive {
@@ -3310,103 +5433,149 @@ async fn config_apply_prints_the_route_result_or_sensitive_approval_and_exits_wh
                 "previous_revision":"a".repeat(64),"revision":"b".repeat(64),"change_id":SELECTED_REVIEW,"replayed":false})
         };
         let result = configuration_result(data);
-        let server = ConfigServer::start(result.clone()).await;
-        let output = cli(&server.origin, &["config", "apply", SELECTED_REVIEW]).await;
-        assert_eq!(output.status.code(), Some(i32::from(sensitive)));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-            result
-        );
-        assert_eq!(
-            server.requests(),
-            vec![
-                json!({"name":"apply_change","arguments":{"organization_id":ORG,"change_id":SELECTED_REVIEW}})
-            ]
-        );
-        assert_eq!(server.frames.load(Ordering::SeqCst), 3);
+        // Piped and `--json` output both print the result unchanged.
+        for flags in [&[][..], &["--json"]] {
+            let server = ConfigServer::start(result.clone()).await;
+            let mut args = vec!["config", "apply", SELECTED_REVIEW];
+            args.extend(flags);
+            let output = cli(&server.origin, &args).await;
+            // A held change exits 2, like `config apply --file` awaiting approval.
+            assert_eq!(output.status.code(), Some(if sensitive { 2 } else { 0 }));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                result
+            );
+            assert_eq!(
+                server.requests(),
+                vec![
+                    json!({"name":"apply_change","arguments":{"organization_id":ORG,"change_id":SELECTED_REVIEW}})
+                ]
+            );
+            assert_eq!(server.frames.load(Ordering::SeqCst), 3);
+        }
     }
 }
+
+const PRIVATE_BETA_GUIDANCE: &str = "An organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for the feature.";
 
 #[tokio::test]
 async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
     for (args, code, message) in [
         (
-            vec!["get"],
+            vec!["config", "get"],
             "NOT_AUTHORIZED",
             "This agent's sign-in lacks the setup:write permission; reconnect the agent and approve setup:write as an organization administrator.",
         ),
         (
-            vec![
-                "describe",
-                "repository.wiki_settings.update",
-                "--param",
-                "repo_id=foreign",
-            ],
-            "NOT_AUTHORIZED",
-            "This agent's sign-in lacks the org:configure permission; reconnect the agent and approve org:configure as an organization administrator.",
+            vec!["config", "get"],
+            "NOT_AUTHENTICATED",
+            "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.",
         ),
         (
-            vec!["apply", SELECTED_REVIEW],
+            vec!["setup", "status", "--json"],
+            "NOT_AUTHENTICATED",
+            "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.",
+        ),
+        (
+            vec!["config", "apply", SELECTED_REVIEW],
+            "PRIVATE_BETA_REQUIRED",
+            "Slack is in private beta.",
+        ),
+        (
+            vec!["config", "apply", SELECTED_REVIEW],
             "INVALID_INPUT",
             "The revision changed; current revision is bbbbbbbb.",
         ),
         (
-            vec!["get", "--environment", REPOSITORY],
+            vec!["config", "get", "--environment", REPOSITORY],
             "RESOURCE_NOT_FOUND",
             "Environment not found",
         ),
         (
-            vec!["get", "--repo", "another/repository"],
+            vec!["config", "get", "--repo", "another/repository"],
             "RESOURCE_NOT_FOUND",
             "Repository not found",
         ),
         (
-            vec!["apply", SELECTED_REVIEW],
+            vec!["config", "apply", SELECTED_REVIEW],
             "RESOURCE_NOT_FOUND",
             "Configuration change not found",
         ),
         (
-            vec!["operations", "--area", "NEW_SERVER_AREA"],
-            "INVALID_INPUT",
-            "Unknown configuration area",
-        ),
-        (
-            vec!["get", "--environment", REPOSITORY, "--repo", "owner/name"],
-            "INVALID_INPUT",
-            "Choose an environment or repository, not both",
-        ),
-        (
             vec![
-                "describe",
-                "new.catalog.operation",
-                "--param",
-                "org_id=foreign",
+                "config",
+                "get",
+                "--environment",
+                REPOSITORY,
+                "--repo",
+                "owner/name",
             ],
             "INVALID_INPUT",
-            "A parameter the route does not name is refused",
+            "Choose an environment or repository, not both",
         ),
     ] {
         let body = json!({"ok":false,"error":{"code":code,"message":message,"retryable":false}});
         let result = json!({"isError":true,"structuredContent":body,
             "content":[{"type":"text","text":body.to_string()}]});
         let server = ConfigServer::start(result.clone()).await;
-        let mut command = vec!["config"];
-        command.extend(args);
-        let output = cli(&server.origin, &command).await;
+        let output = cli(&server.origin, &args).await;
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             result
         );
-        if code == "NOT_AUTHORIZED" {
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure")
-            );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let program = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+            .unwrap()
+            .display()
+            .to_string();
+        let expected_login = format!("{program} --base-url {} --org {ORG} init", server.origin);
+        match code {
+            "PRIVATE_BETA_REQUIRED" => {
+                assert!(
+                    stderr.contains(&format!("{message} {PRIVATE_BETA_GUIDANCE}")),
+                    "{stderr}"
+                );
+                assert!(!stderr.contains(SETUP_LOGIN), "{stderr}");
+            }
+            "NOT_AUTHORIZED" => assert!(stderr.contains(&expected_login), "{stderr}"),
+            // The server's reason, then the setup sign-in on its own line.
+            "NOT_AUTHENTICATED" => assert!(
+                stderr.contains(&format!("{message}\n{expected_login}\n")),
+                "{stderr}"
+            ),
+            _ => assert!(!stderr.contains(SETUP_LOGIN), "{stderr}"),
         }
+        assert!(!stderr.contains(TOKEN), "{stderr}");
         assert_eq!(server.requests().len(), 1);
         assert_eq!(server.frames.load(Ordering::SeqCst), 3);
     }
+
+    // Human-mode `setup status` (without `--json`) must not dump the raw MCP envelope to stdout.
+    let message = "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.";
+    let body = json!({"ok":false,"error":{"code":"NOT_AUTHENTICATED","message":message,"retryable":false}});
+    let result = json!({"isError":true,"structuredContent":body,
+        "content":[{"type":"text","text":body.to_string()}]});
+    let server = ConfigServer::start(result).await;
+    let output = cli(&server.origin, &["setup", "status"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let program = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+        .unwrap()
+        .display()
+        .to_string();
+    let expected_login = format!("{program} --base-url {} --org {ORG} init", server.origin);
+    assert!(
+        stderr.contains(&format!("{message}\n{expected_login}\n")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(TOKEN), "{stderr}");
 }
 
 #[tokio::test]
@@ -3439,16 +5608,6 @@ async fn config_input_and_credential_failures_make_no_tool_call() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("NAME=VALUE"));
     assert_eq!(server.frames.load(Ordering::SeqCst), 0);
 
-    let oversized =
-        json!({"operation":"repository.wiki_settings.update", "input":{"text":"x".repeat(8192)}});
-    std::fs::write(&file, serde_json::to_vec(&oversized).unwrap()).unwrap();
-    let output = cli(&server.origin, &["config", "propose", path]).await;
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("MCP input exceeds 8192 bytes"));
-    assert!(server.requests().is_empty());
-    // The existing transport negotiates before checking the tool-call frame.
-    assert_eq!(server.frames.load(Ordering::SeqCst), 2);
-
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
@@ -3464,15 +5623,49 @@ async fn config_input_and_credential_failures_make_no_tool_call() {
     .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure")
+        stderr.contains(&format!(" --base-url {} init`\n", server.origin)),
+        "{stderr}"
     );
-    assert_eq!(server.frames.load(Ordering::SeqCst), 2);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
 }
 
 // A shared bearer can authorize both targets; each invocation must name its own
 // selected organization, even when the tool has no other arguments.
+/// Piped stdout and `--json` keep the tool result that the wiki and
+/// architecture reads printed before they had a terminal view.
+#[tokio::test]
+async fn wiki_architecture_and_ask_reads_keep_the_tool_result_off_a_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let result = configuration_result(json!({
+        "repository_id": REPOSITORY,
+        "build": {"id": REPOSITORY, "commit_sha": "a".repeat(40), "generator_version": "1", "finished_at": null},
+        "pages": [],
+        "page_key": "index",
+        "body_markdown": {"untrusted_text": "# Index"}
+    }));
+    let server = ConfigServer::start(result.clone()).await;
+    for args in [
+        vec!["wiki", "list", "--repo", "owner/name"],
+        vec!["wiki", "get", "index", "--repo", "owner/name"],
+        vec!["architecture", REPOSITORY],
+        vec!["ask", "--repo", "owner/name", "Where is auth?"],
+    ] {
+        for json_flag in [false, true] {
+            let mut args = args.clone();
+            if json_flag {
+                args.push("--json");
+            }
+            let output =
+                cli_for_organization(&server.origin, &args, directory.path(), ORG, true).await;
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(printed, result, "{args:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn native_mcp_commands_send_each_selected_organization() {
     let directory = tempfile::tempdir().unwrap();
@@ -3524,15 +5717,6 @@ async fn native_mcp_commands_send_each_selected_organization() {
             "request_reverification",
         ),
         (vec!["config", "get"], "get_configuration"),
-        (vec!["config", "operations"], "list_operations"),
-        (
-            vec!["config", "describe", "organization.settings.update"],
-            "describe_operation",
-        ),
-        (
-            vec!["config", "propose", file.to_str().unwrap()],
-            "propose_change",
-        ),
         (vec!["config", "apply", SELECTED_REVIEW], "apply_change"),
     ];
     let server = ConfigServer::start(configuration_result(json!({}))).await;
@@ -3562,8 +5746,8 @@ async fn native_mcp_commands_send_each_selected_organization() {
             }
         }
     }
-    assert_eq!(server.requests().len(), 64);
-    assert_eq!(server.frames.load(Ordering::SeqCst), 192);
+    assert_eq!(server.requests().len(), 52);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 156);
 
     // A personal token names no organization, and the console shows no ID to
     // copy: the CLI asks the server for the token's only organization.
@@ -3613,6 +5797,7 @@ async fn foreign_native_targets_preserve_server_refusals_without_fallback_or_ret
             "--commit",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ],
+        vec!["setup", "status", "--json"],
         vec!["config", "get"],
         vec!["config", "apply", SELECTED_REVIEW],
     ] {
@@ -3627,55 +5812,1511 @@ async fn foreign_native_targets_preserve_server_refusals_without_fallback_or_ret
         assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
     }
     let requests = server.requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(
         requests
             .iter()
             .all(|request| request["arguments"]["organization_id"] == OTHER_ORG)
     );
-    assert_eq!(server.frames.load(Ordering::SeqCst), 12);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 15);
 }
 
 #[tokio::test]
-async fn config_proposal_targets_must_match_the_selected_organization() {
+async fn ci_deploy_with_a_commit_and_selector_needs_no_workflow_run_event_file() {
+    // Keep ownership of the endpoint and close connections without an HTTP response.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
     let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("change.json");
-    let server = ConfigServer::start(configuration_result(json!({}))).await;
-    for target in [
-        json!(OTHER_ORG),
-        Value::Null,
-        json!(42),
-        json!("invalid-secret-canary"),
-    ] {
-        let change = json!({"organization_id":target,"operation":"repository.wiki_settings.update","parameters":{},"input":{"enabled":true}});
-        let bytes = serde_json::to_vec(&change).unwrap();
-        std::fs::write(&file, &bytes).unwrap();
-        let output = cli(
-            &server.origin,
-            &["config", "propose", file.to_str().unwrap()],
-        )
-        .await;
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(diagnostic.contains("organization_id"), "{diagnostic}");
-        assert!(!diagnostic.contains("invalid-secret-canary"));
-        assert!(!diagnostic.contains(TOKEN));
-        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let missing = directory.path().join("event.json");
+    let cases: [(&[&str], i32); 6] = [
+        (&["--commit", CI_HEAD, "--run", "8", "--attempt", "2"], 4),
+        (&["--commit", CI_HEAD, "--run", "8"], 4),
+        (&["--commit", CI_HEAD, "--deployment", "9"], 4),
+        (&["--commit", CI_HEAD, "--aws-run", "7"], 4),
+        // The event still supplies the run or the commit, so its absence is refused before any read.
+        (&["--commit", CI_HEAD], 1),
+        (&["--run", "8", "--attempt", "2"], 1),
+    ];
+    for (flags, code) in cases {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", &origin, "--org", ORG, "ci", "deploy"])
+            .args(["--repo", "acme/app", "--timeout", "0"])
+            .args(flags)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("COMMIT_SHA")
+            .env_remove("GITHUB_RUN_ID")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .env("GITHUB_EVENT_NAME", "workflow_run")
+            .env("GITHUB_EVENT_PATH", &missing)
+            .env("PATH", "")
+            .current_dir(directory.path())
+            .kill_on_drop(true);
+        let mut connected = false;
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let output = command.output();
+            tokio::pin!(output);
+            loop {
+                tokio::select! {
+                    biased;
+                    connection = listener.accept() => {
+                        connected = true;
+                        drop(connection.unwrap());
+                    }
+                    result = &mut output => break result,
+                }
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{flags:?}: {stderr}");
+        assert_eq!(connected, code == 4, "{flags:?}: {stderr}");
+        if code == 1 {
+            assert!(
+                stderr.contains(
+                    "the workflow_run event payload names no completed run. Set the commit with \
+                     --commit or COMMIT_SHA and select the deploy with --deployment for a GitHub \
+                     deployment, --aws-run for a CodePipeline or Amplify run, or --run for a \
+                     GitHub Actions run"
+                ),
+                "{flags:?}: {stderr}"
+            );
+            assert!(
+                stderr
+                    .trim_end()
+                    .ends_with(". See https://proofline.sh/help/ci-deploy-refused-read/"),
+                "{flags:?}: {stderr}"
+            );
+        } else {
+            assert!(
+                !stderr.contains("the workflow_run event payload names no completed run"),
+                "{flags:?}: {stderr}"
+            );
+        }
     }
-    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
-    let change = json!({"organization_id":ORG,"operation":"repository.wiki_settings.update","parameters":{},"input":{"enabled":true}});
-    std::fs::write(&file, serde_json::to_vec(&change).unwrap()).unwrap();
-    let output = cli(
-        &server.origin,
-        &["config", "propose", file.to_str().unwrap()],
+}
+
+#[tokio::test]
+async fn ci_deploy_selector_mismatch_omits_private_beta_note_when_another_target_is_verified() {
+    const VERIFY_PRIVATE_BETA_HINT: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for Verify.";
+    const WORKSPACE_BREADCRUMB: &str =
+        "Settings → Workspace → General & Notifications → Private beta";
+
+    let deploy_json = |environment_id: &str,
+                       github_environment: &str,
+                       state: &str,
+                       landing: Option<&str>,
+                       url: &str| {
+        json!({
+            "environment_id": environment_id,
+            "github_environment": github_environment,
+            "deployment_task": "deploy",
+            "workflow_run_id": 7,
+            "workflow_run_attempt": 1,
+            "workflow_run_attempts": [1],
+            "state": state,
+            "regressed": false,
+            "checkpoints": [
+                { "checkpoint": "LANDING", "result": landing, "due_at": "2026-11-21T00:00:00Z" },
+                { "checkpoint": "MINUTES_20", "result": null, "due_at": "2026-11-21T00:20:00Z" },
+                { "checkpoint": "HOUR_1", "result": null, "due_at": "2026-11-21T01:00:00Z" },
+                { "checkpoint": "DAY_1", "result": null, "due_at": "2026-11-22T00:00:00Z" }
+            ],
+            "gaps": [],
+            "deploy_url": url
+        })
+    };
+    let verified_staging = deploy_json(
+        "0190f3a0-0000-7000-8000-0000000000e1",
+        "staging",
+        "VERIFIED",
+        Some("HEALTHY"),
+        "https://console.proofline.example/deploys/1",
+    );
+    let verified_production = deploy_json(
+        "0190f3a0-0000-7000-8000-0000000000e2",
+        "production",
+        "VERIFIED",
+        Some("HEALTHY"),
+        "https://console.proofline.example/deploys/2",
+    );
+    let unverified_staging = deploy_json(
+        "0190f3a0-0000-7000-8000-0000000000e1",
+        "staging",
+        "UNVERIFIED",
+        None,
+        "https://console.proofline.example/deploys/1",
+    );
+    let unverified_production = deploy_json(
+        "0190f3a0-0000-7000-8000-0000000000e2",
+        "production",
+        "UNVERIFIED",
+        None,
+        "https://console.proofline.example/deploys/2",
+    );
+    let selector_ending = format!(
+        "Proofline recorded 1 deploy of acme/app at {CI_HEAD}, and none matches --environment-id, --aws-run, --github-environment, --task, --deployment, --run or --attempt after 0 minutes. The result is not established."
+    );
+    let unverified_ending = format!(
+        "Proofline has no Verify result for the deploy of acme/app at {CI_HEAD}, as when Verify was off at its landing: https://console.proofline.example/deploys/2. The result is not established."
+    );
+    let no_record_ending = format!(
+        "No deploy of acme/app at {CI_HEAD} was recorded after 0 minutes. The result is not established."
+    );
+    let unverified_text_line = "production deploy run 7 attempt 1: LANDING NOT_RECORDED; state UNVERIFIED; gaps none; https://console.proofline.example/deploys/2\n";
+    let verified_text_line = "production deploy run 7 attempt 1: LANDING HEALTHY; state VERIFIED; gaps none; https://console.proofline.example/deploys/2\n";
+    let cases = [
+        (
+            "verified other target excluded by selector",
+            json!({ "recorded": true, "deploys": [verified_staging.clone()] }),
+            2,
+            false,
+            selector_ending.as_str(),
+            "",
+        ),
+        (
+            "unverified selected deploy alongside verified other target",
+            json!({ "recorded": true, "deploys": [verified_staging, unverified_production] }),
+            2,
+            true,
+            unverified_ending.as_str(),
+            unverified_text_line,
+        ),
+        (
+            "no deploy recorded for commit",
+            json!({ "recorded": false, "deploys": [] }),
+            2,
+            true,
+            no_record_ending.as_str(),
+            "",
+        ),
+        (
+            "unverified other target excluded by selector",
+            json!({ "recorded": true, "deploys": [unverified_staging] }),
+            2,
+            true,
+            selector_ending.as_str(),
+            "",
+        ),
+        (
+            "checked selected deploy",
+            json!({ "recorded": true, "deploys": [verified_production] }),
+            0,
+            false,
+            "No regression observed at LANDING.",
+            verified_text_line,
+        ),
+    ];
+
+    for (name, body, expected_code, expects_beta_note, expected_last_line, expected_text_stdout) in
+        cases
+    {
+        for json_mode in [true, false] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&reads);
+            let response = body.clone();
+            let app = Router::new()
+                .route(
+                    &format!("/api/v1/organizations/{ORG}/repository-names"),
+                    get(|| async {
+                        Json(json!({ "repositories": [{ "id": REPOSITORY, "full_name": "acme/app" }] }))
+                    }),
+                )
+                .route(
+                    &format!(
+                        "/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/commits/{CI_HEAD}/deploy-verifications"
+                    ),
+                    get(move || {
+                        let counted = Arc::clone(&counted);
+                        let response = response.clone();
+                        async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            Json(response)
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let directory = tempfile::tempdir().unwrap();
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+            command
+                .args(["--base-url", &origin, "--org", ORG, "ci", "deploy"])
+                .args([
+                    "--repo",
+                    "acme/app",
+                    "--commit",
+                    CI_HEAD,
+                    "--environment",
+                    "production",
+                    "--timeout",
+                    "0",
+                ]);
+            if json_mode {
+                command.arg("--json");
+            }
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                command
+                    .env("PROOFLINE_TOKEN", TOKEN)
+                    .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                    .env_remove("GITHUB_EVENT_NAME")
+                    .env_remove("GITHUB_EVENT_PATH")
+                    .env_remove("GITHUB_RUN_ID")
+                    .env_remove("COMMIT_SHA")
+                    .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+                    .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+                    .current_dir(directory.path())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            server.abort();
+
+            let mode = if json_mode { "json" } else { "text" };
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(expected_code),
+                "{name} ({mode}): {stderr}"
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 1, "{name} ({mode}): {stderr}");
+            if json_mode {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&stdout).unwrap(),
+                    body,
+                    "{name} ({mode}): {stdout}"
+                );
+            } else {
+                assert_eq!(stdout, expected_text_stdout, "{name} ({mode}): {stdout}");
+            }
+            assert!(
+                !stdout.contains("private beta"),
+                "{name} ({mode}): {stdout}"
+            );
+            assert!(
+                !stderr.contains("Private beta page"),
+                "{name} ({mode}): {stderr}"
+            );
+            assert!(
+                !stderr.contains("Settings → Organization"),
+                "{name} ({mode}): {stderr}"
+            );
+            assert!(
+                !stderr.contains("Settings → Private beta"),
+                "{name} ({mode}): {stderr}"
+            );
+            let stderr_lines: Vec<&str> = stderr.lines().collect();
+            if expects_beta_note {
+                assert_eq!(
+                    stderr_lines,
+                    vec![VERIFY_PRIVATE_BETA_HINT, expected_last_line],
+                    "{name} ({mode}): {stderr}"
+                );
+                assert_eq!(
+                    stderr.matches(WORKSPACE_BREADCRUMB).count(),
+                    1,
+                    "{name} ({mode}): {stderr}"
+                );
+            } else {
+                assert_eq!(
+                    stderr_lines,
+                    vec![expected_last_line],
+                    "{name} ({mode}): {stderr}"
+                );
+                assert_eq!(
+                    stderr.matches(WORKSPACE_BREADCRUMB).count(),
+                    0,
+                    "{name} ({mode}): {stderr}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    for (name, body, expected_code, expects_beta_note, expected_text_line, expected_last_line) in [
+        (
+            "terminal unverified deploy",
+            json!({
+                "recorded": true,
+                "deploys": [deploy_json(
+                    "0190f3a0-0000-7000-8000-0000000000e2",
+                    "production",
+                    "UNVERIFIED",
+                    None,
+                    "https://console.proofline.example/deploys/2",
+                )]
+            }),
+            2,
+            true,
+            unverified_text_line.trim_end(),
+            unverified_ending.as_str(),
+        ),
+        (
+            "terminal checked deploy",
+            json!({
+                "recorded": true,
+                "deploys": [deploy_json(
+                    "0190f3a0-0000-7000-8000-0000000000e2",
+                    "production",
+                    "VERIFIED",
+                    Some("HEALTHY"),
+                    "https://console.proofline.example/deploys/2",
+                )]
+            }),
+            0,
+            false,
+            verified_text_line.trim_end(),
+            "No regression observed at LANDING.",
+        ),
+    ] {
+        let app = Router::new()
+            .route(
+                &format!("/api/v1/organizations/{ORG}/repository-names"),
+                get(|| async {
+                    Json(json!({ "repositories": [{ "id": REPOSITORY, "full_name": "acme/app" }] }))
+                }),
+            )
+            .route(
+                &format!(
+                    "/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/commits/{CI_HEAD}/deploy-verifications"
+                ),
+                get(move || {
+                    let body = body.clone();
+                    async move { Json(body) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let line = format!(
+            "'{}' --base-url '{origin}' --org '{ORG}' ci deploy --repo acme/app --commit '{CI_HEAD}' --environment production --timeout 0",
+            env!("CARGO_BIN_EXE_proofline"),
+        );
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new("/usr/bin/script")
+                .args(["--quiet", "--return", "--command", &line, "/dev/null"])
+                .env("SHELL", "/bin/sh")
+                .env("PROOFLINE_TOKEN", TOKEN)
+                .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                .env_remove("GITHUB_EVENT_NAME")
+                .env_remove("GITHUB_EVENT_PATH")
+                .env_remove("GITHUB_RUN_ID")
+                .env_remove("COMMIT_SHA")
+                .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+                .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+                .current_dir(directory.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+
+        let shown = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        assert_eq!(output.status.code(), Some(expected_code), "{name}: {shown}");
+        assert!(shown.contains(expected_text_line), "{name}: {shown}");
+        assert!(shown.contains(expected_last_line), "{name}: {shown}");
+        assert!(!shown.contains("Private beta page"), "{name}: {shown}");
+        if expects_beta_note {
+            assert!(shown.contains(VERIFY_PRIVATE_BETA_HINT), "{name}: {shown}");
+            assert_eq!(
+                shown.matches(WORKSPACE_BREADCRUMB).count(),
+                1,
+                "{name}: {shown}"
+            );
+        } else {
+            assert!(
+                !shown.contains("Verify is in private beta."),
+                "{name}: {shown}"
+            );
+            assert_eq!(
+                shown.matches(WORKSPACE_BREADCRUMB).count(),
+                0,
+                "{name}: {shown}"
+            );
+        }
+    }
+}
+
+const APPROVAL: &str = "0190f3a0-0000-7000-8000-0000000000a1";
+const APPROVAL_ENTERPRISE: &str = "0190f3a0-0000-7000-8000-0000000000e1";
+const ENTERPRISE_READ_GRANT: &str = "ple_enterpriseapprovals";
+
+/// Serves one approval read and records every request, so a test sees an MCP
+/// call or a second read.
+async fn approval_server(status: StatusCode, reply: Value) -> (Origin, Arc<Mutex<Vec<String>>>) {
+    approval_sequence(TOKEN, vec![(status, reply)], None).await
+}
+
+/// Serves `replies` in order, the last one again for any later request, and
+/// records every request. The selected reply can be delayed past the deadline.
+async fn approval_sequence(
+    token: &'static str,
+    replies: Vec<(StatusCode, Value)>,
+    slow_reply: Option<usize>,
+) -> (Origin, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let recorded = Arc::clone(&recorded);
+        let replies = replies.clone();
+        async move {
+            assert_eq!(
+                request.headers()[header::AUTHORIZATION],
+                format!("Bearer {token}")
+            );
+            let served = {
+                let mut recorded = recorded.lock().unwrap();
+                recorded.push(format!("{} {}", request.method(), request.uri()));
+                recorded.len() - 1
+            };
+            if slow_reply == Some(served) {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+            let (status, reply) = &replies[served.min(replies.len() - 1)];
+            let kind = if status.is_success() {
+                "application/json"
+            } else {
+                "application/problem+json"
+            };
+            (*status, [(header::CONTENT_TYPE, kind)], reply.to_string()).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Origin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, seen)
+}
+
+fn approval_receipt(status: &str) -> Value {
+    json!({
+        "id": APPROVAL,
+        "status": status,
+        "base_revision": "rev-7",
+        "approval_categories": ["SPEND"],
+        "changes": {"code_review_ceiling_microdollars": {"before": 20_000_000, "after": "[masked]"}},
+        "expires_at": "2026-12-06T10:00:00Z",
+    })
+}
+
+#[tokio::test]
+async fn config_approval_prints_the_receipt_from_one_v2_read() {
+    // `approved` stands for a terminal status this CLI does not know yet.
+    // Piped stdout and `--json` print the same receipt.
+    for (status, json_flag) in [
+        ("pending", false),
+        ("expired", false),
+        ("approved", false),
+        ("pending", true),
+    ] {
+        let receipt = approval_receipt(status);
+        let (origin, seen) = approval_server(StatusCode::OK, receipt.clone()).await;
+        let mut args = vec!["config", "approval", APPROVAL];
+        if json_flag {
+            args.push("--json");
+        }
+        let output = cli(&origin.to_string(), &args).await;
+        assert!(output.status.success(), "{output:?}");
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed, receipt);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("GET /v2/orgs/{ORG}/approvals/{APPROVAL}")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_approval_reports_a_typed_refusal_without_retrying() {
+    let (origin, seen) = approval_server(
+        StatusCode::NOT_FOUND,
+        json!({
+            "type": "urn:proofline:api:v2:not_found",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "No approval with this ID is visible to this caller.",
+        }),
     )
     .await;
+    let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("urn:proofline:api:v2:not_found"),
+        "{stderr}"
     );
-    assert_eq!(server.requests()[0]["arguments"]["organization_id"], ORG);
-    assert_eq!(server.frames.load(Ordering::SeqCst), 3);
+    assert!(stderr.contains("No approval with this ID"), "{stderr}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [format!("GET /v2/orgs/{ORG}/approvals/{APPROVAL}")]
+    );
+
+    for (code, detail) in [
+        (
+            "not_authorized",
+            "This credential is repository-restricted.",
+        ),
+        ("sso_required", "Complete single sign-on."),
+        ("private_beta_required", "This feature is in private beta."),
+    ] {
+        let (origin, seen) = approval_server(
+            StatusCode::FORBIDDEN,
+            json!({"type": "urn:proofline:api:v2:forbidden", "title": "Forbidden",
+                "status": 403, "code": code, "detail": detail}),
+        )
+        .await;
+        let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(detail), "{stderr}");
+        assert!(!stderr.contains("login"), "{stderr}");
+        assert_eq!(*seen.lock().unwrap(), approval_reads(1));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn config_approval_sign_in_keeps_the_service_organization_and_explicit_ca() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let ca = "corporate root.pem";
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        root.join(ca),
+    )
+    .unwrap();
+    let command = |origin: &Origin| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", &origin.to_string(), "--org", ORG])
+            .args(["config", "approval", APPROVAL])
+            .env_clear()
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .current_dir(&root);
+        command
+    };
+    let login = |origin: &Origin| {
+        format!(
+            "{} --base-url {origin} --org {ORG} --ca-cert '{}' login --add-scope org:read",
+            program_word(),
+            root.join(ca).display()
+        )
+    };
+    let (origin, seen) = approval_server(StatusCode::OK, approval_receipt("pending")).await;
+    let output = command(&origin)
+        .args(["--ca-cert", ca])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.ends_with(&format!("\nhint: run `{}`\n", login(&origin))),
+        "{stderr}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    for wait in [false, true] {
+        let mut replies = Vec::new();
+        if wait {
+            replies.push((StatusCode::OK, approval_receipt("pending")));
+        }
+        let problem = if wait {
+            json!({"status": 403, "title": "Forbidden", "code": "scope_required"})
+        } else {
+            json!({"status": 403, "title": "Forbidden",
+                "detail": "this API token needs the org:read scope"})
+        };
+        replies.push((StatusCode::FORBIDDEN, problem));
+        let (origin, seen) = approval_sequence(TOKEN, replies, None).await;
+        let mut read = command(&origin);
+        if wait {
+            read.args(["--wait", "10", "--interval", "1"]);
+        }
+        let output = read
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .args(["--ca-cert", ca])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.ends_with(&format!(
+            "\nhint: replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `{}`\n",
+            login(&origin)
+        )), "{stderr}");
+        assert_eq!(stderr.matches("--ca-cert").count(), 1);
+        assert!(!stderr.contains(TOKEN) && !stderr.contains("BEGIN CERTIFICATE"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            approval_reads(if wait { 2 } else { 1 })
+        );
+    }
+
+    let (origin, seen) = approval_server(
+        StatusCode::UNAUTHORIZED,
+        json!({"title": "Unauthorized", "status": 401, "detail": "The credential expired."}),
+    )
+    .await;
+    let output = command(&origin)
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PROOFLINE_CA_CERT", ca)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.ends_with(&format!(
+        "\nhint: replace `PROOFLINE_TOKEN` with a valid token that has the org:read scope, or unset it and run `{} --base-url {origin} --org {ORG} login --add-scope org:read`\n",
+        program_word()
+    )), "{stderr}");
+    assert!(!stderr.contains(ca), "{stderr}");
+    assert_eq!(*seen.lock().unwrap(), approval_reads(1));
+}
+
+#[tokio::test]
+async fn config_approval_sends_one_read_when_throttled_or_unavailable() {
+    for (status, kind) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "urn:proofline:api:v2:rate_limited",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "urn:proofline:api:v2:unavailable",
+        ),
+    ] {
+        let problem = json!({"type": kind, "title": "Try later", "status": status.as_u16()});
+        let (origin, seen) = approval_server(status, problem.clone()).await;
+        let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
+        assert_eq!(output.status.code(), Some(1), "{status}: {output:?}");
+        assert!(output.stdout.is_empty(), "{status}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(kind), "{status}: {stderr}");
+        assert_eq!(*seen.lock().unwrap(), approval_reads(1), "{status}");
+
+        // While waiting, only a pending receipt schedules another read.
+        let (code, printed, stderr, seen) = approval_wait(vec![(status, problem)], None).await;
+        assert_eq!(code, Some(1), "{status}: {stderr}");
+        assert_eq!(printed, None, "{status}");
+        assert!(stderr.contains(kind), "{status}: {stderr}");
+        assert_eq!(seen, approval_reads(1), "{status}");
+    }
+}
+
+/// `config approval --wait` against `replies`: the exit code, the printed
+/// receipt if any, the diagnostics and the requests it sent.
+async fn approval_wait(
+    replies: Vec<(StatusCode, Value)>,
+    slow_reply: Option<usize>,
+) -> (Option<i32>, Option<Value>, String, Vec<String>) {
+    let (origin, seen) = approval_sequence(TOKEN, replies, slow_reply).await;
+    let output = cli(
+        &origin.to_string(),
+        &[
+            "config",
+            "approval",
+            APPROVAL,
+            "--wait",
+            "2",
+            "--interval",
+            "1",
+        ],
+    )
+    .await;
+    let seen = seen.lock().unwrap().clone();
+    (
+        output.status.code(),
+        serde_json::from_slice(&output.stdout).ok(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        seen,
+    )
+}
+
+fn approval_reads(count: usize) -> Vec<String> {
+    vec![format!("GET /v2/orgs/{ORG}/approvals/{APPROVAL}"); count]
+}
+
+#[tokio::test]
+async fn config_approval_wait_stops_at_a_decision_or_expiry() {
+    let pending = || (StatusCode::OK, approval_receipt("pending"));
+    // `approved` stands for a status this CLI does not know yet.
+    for (last, exit, diagnostic) in [
+        ("applied", 0, None),
+        ("rejected", 3, Some("the approval is rejected")),
+        ("expired", 3, Some("the approval is expired")),
+        ("approved", 3, Some("not counted as applied")),
+    ] {
+        let receipt = approval_receipt(last);
+        let (code, printed, stderr, seen) =
+            approval_wait(vec![pending(), (StatusCode::OK, receipt.clone())], None).await;
+        assert_eq!(code, Some(exit), "{last}: {stderr}");
+        assert_eq!(printed, Some(receipt), "{last}");
+        assert_eq!(seen, approval_reads(2), "{last}");
+        // A log gets the pending status once, as a plain line.
+        assert!(
+            stderr.starts_with("Approval is pending (0s)...\n"),
+            "{last}: {stderr:?}"
+        );
+        assert!(!stderr.contains(['\r', '\x1b']), "{last}: {stderr:?}");
+        match diagnostic {
+            Some(diagnostic) => assert!(stderr.contains(diagnostic), "{last}: {stderr}"),
+            None => assert_eq!(stderr, "Approval is pending (0s)...\n"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn config_approval_wait_ends_at_its_deadline_or_a_refusal() {
+    // Still pending at the deadline: reads at 0 s and 1 s, but not at 2 s.
+    let receipt = approval_receipt("pending");
+    let (code, printed, stderr, seen) =
+        approval_wait(vec![(StatusCode::OK, receipt.clone())], None).await;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(printed, Some(receipt.clone()));
+    assert!(stderr.contains("still pending after 2 seconds"), "{stderr}");
+    assert_eq!(seen, approval_reads(2));
+
+    // A refusal while waiting ends the wait and prints no receipt.
+    let (code, printed, stderr, seen) = approval_wait(
+        vec![
+            (StatusCode::OK, receipt),
+            (
+                StatusCode::NOT_FOUND,
+                json!({"type": "urn:proofline:api:v2:not_found", "title": "Not Found", "status": 404}),
+            ),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(printed, None);
+    assert!(
+        stderr.contains("urn:proofline:api:v2:not_found"),
+        "{stderr}"
+    );
+    assert_eq!(seen, approval_reads(2));
+}
+
+#[tokio::test]
+async fn config_approval_wait_preserves_only_receipts_before_its_deadline() {
+    let pending = approval_receipt("pending");
+    let applied = approval_receipt("applied");
+    let (first_slow, second_slow) = tokio::join!(
+        approval_wait(vec![(StatusCode::OK, applied.clone())], Some(0)),
+        approval_wait(
+            vec![(StatusCode::OK, pending.clone()), (StatusCode::OK, applied)],
+            Some(1),
+        ),
+    );
+    let (code, printed, stderr, seen) = second_slow;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(printed, Some(pending));
+    assert_eq!(seen, approval_reads(2));
+
+    let (code, printed, stderr, seen) = first_slow;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(printed, None);
+    assert!(
+        stderr.contains("no approval status was received"),
+        "{stderr}"
+    );
+    assert_eq!(seen, approval_reads(1));
+}
+
+#[tokio::test]
+async fn config_approval_refuses_an_environment_token_without_an_organization() {
+    let (origin, seen) = approval_server(StatusCode::OK, approval_receipt("pending")).await;
+    let directory = tempfile::tempdir().unwrap();
+    for wait in [&[][..], &["--wait", "2"]] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", &origin.to_string()])
+            .args(["config", "approval", APPROVAL])
+            .args(wait)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .current_dir(directory.path())
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--org or PROOFLINE_ORGANIZATION_ID"),
+            "{output:?}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+fn enterprise_approval_command(origin: &Origin) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            &origin.to_string(),
+            "config",
+            "approval",
+            APPROVAL,
+        ])
+        .args(["--enterprise", APPROVAL_ENTERPRISE])
+        .env("PROOFLINE_TOKEN", ENTERPRISE_READ_GRANT)
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1");
+    command
+}
+
+fn enterprise_approval_read() -> String {
+    format!("GET /v2/enterprises/{APPROVAL_ENTERPRISE}/approvals/{APPROVAL}")
+}
+
+fn enterprise_approval_receipt(status: &str) -> Value {
+    let mut receipt = json!({
+        "id": APPROVAL,
+        "status": status,
+        "approval_categories": ["spend"],
+        "changes": {"code_review_ceiling_microdollars": {"before": 20_000_000, "after": "[masked]"}},
+        "expires_at": "2026-12-06T10:00:00Z",
+    });
+    if matches!(status, "applied" | "rejected") {
+        receipt["decided_at"] = json!("2026-12-06T09:00:00Z");
+    }
+    receipt
+}
+
+#[tokio::test]
+async fn config_approval_reads_an_enterprise_receipt_once() {
+    for status in ["pending", "expired", "applied", "rejected"] {
+        let receipt = enterprise_approval_receipt(status);
+        let (origin, seen) = approval_sequence(
+            ENTERPRISE_READ_GRANT,
+            vec![(StatusCode::OK, receipt.clone())],
+            None,
+        )
+        .await;
+        let output = enterprise_approval_command(&origin).output().await.unwrap();
+        assert!(output.status.success(), "{status}: {output:?}");
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed, receipt);
+        assert_eq!(*seen.lock().unwrap(), [enterprise_approval_read()]);
+    }
+}
+
+#[tokio::test]
+async fn config_approval_waits_on_the_same_enterprise_receipt_until_applied() {
+    let receipt = enterprise_approval_receipt("applied");
+    let (origin, seen) = approval_sequence(
+        ENTERPRISE_READ_GRANT,
+        vec![
+            (StatusCode::OK, enterprise_approval_receipt("pending")),
+            (StatusCode::OK, receipt.clone()),
+        ],
+        None,
+    )
+    .await;
+    let output = enterprise_approval_command(&origin)
+        .args(["--wait", "5", "--interval", "1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed, receipt);
+    assert_eq!(*seen.lock().unwrap(), vec![enterprise_approval_read(); 2]);
+}
+
+#[tokio::test]
+async fn config_approval_refuses_an_enterprise_with_an_organization_or_no_grant() {
+    let (origin, seen) = approval_sequence(
+        ENTERPRISE_READ_GRANT,
+        vec![(StatusCode::OK, enterprise_approval_receipt("pending"))],
+        None,
+    )
+    .await;
+    let mut flag = enterprise_approval_command(&origin);
+    flag.args(["--org", ORG]);
+    let mut env = enterprise_approval_command(&origin);
+    env.env("PROOFLINE_ORGANIZATION_ID", ORG);
+    let mut no_grant = enterprise_approval_command(&origin);
+    no_grant.env_remove("PROOFLINE_TOKEN");
+    for (mut command, diagnostic) in [
+        (flag, "takes no organization"),
+        (env, "takes no organization"),
+        (
+            no_grant,
+            "needs an enterprise grant: set it as PROOFLINE_TOKEN",
+        ),
+    ] {
+        let output = command.output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn config_approval_reports_enterprise_target_and_scope_refusals() {
+    let not_found = "urn:proofline:api:v2:not_found";
+    let required_scope = "This operation needs an enterprise grant with the required scope or an administrator session.";
+    for (status, problem, diagnostic) in [
+        (
+            StatusCode::NOT_FOUND,
+            json!({"type": not_found, "title": "Not Found", "status": 404}),
+            not_found,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            json!({"title": "forbidden", "status": 403, "detail": required_scope}),
+            required_scope,
+        ),
+    ] {
+        let (origin, seen) =
+            approval_sequence(ENTERPRISE_READ_GRANT, vec![(status, problem)], None).await;
+        let output = enterprise_approval_command(&origin).output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(!stderr.contains(ENTERPRISE_READ_GRANT), "{stderr}");
+        assert_eq!(*seen.lock().unwrap(), [enterprise_approval_read()]);
+    }
+}
+
+const PERSONAL_ASK_TOKEN: &str = "plp_ask_fixture";
+#[tokio::test]
+async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone() {
+    const INVESTIGATION: &str = "0190f3a0-0000-7000-8000-000000000044";
+    let receipt = json!({
+        "id": INVESTIGATION, "environment_id": "0190f3a0-0000-7000-8000-000000000045",
+        "status": "RUNNING", "result": null
+    });
+    let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let recorded = Arc::clone(&asked);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let served = receipt.clone();
+    let routes = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    assert_eq!(
+                        headers[header::AUTHORIZATION],
+                        format!("Bearer {PERSONAL_ASK_TOKEN}")
+                    );
+                    recorded.lock().unwrap().push(body);
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({"outcome": "STARTED", "investigation_id": INVESTIGATION})),
+                    )
+                }
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/investigations/questions/{INVESTIGATION}"),
+            get(move |headers: HeaderMap| {
+                let counted = Arc::clone(&counted);
+                let served = served.clone();
+                async move {
+                    assert_eq!(
+                        headers[header::AUTHORIZATION],
+                        format!("Bearer {PERSONAL_ASK_TOKEN}")
+                    );
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Json(served)
+                }
+            }),
+        );
+    let server = ConfigServer::with_token(Value::Null, routes, PERSONAL_ASK_TOKEN).await;
+    let directory = tempfile::tempdir().unwrap();
+    let args = [
+        "ask",
+        "--repo",
+        "acme/api",
+        "production: why did checkout fail?",
+    ];
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    for args in [args.as_slice(), &json_args] {
+        let output = cli_with_token(
+            &server.origin,
+            args,
+            directory.path(),
+            ORG,
+            false,
+            PERSONAL_ASK_TOKEN,
+        )
+        .await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed, receipt);
+    }
+    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["repository"], "acme/api");
+    assert_eq!(asked[0]["question"], "production: why did checkout fail?");
+    assert_eq!(asked[0]["request_key"], asked[1]["request_key"]);
+    assert_eq!(asked[0]["request_key"].as_str().unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn ask_blocks_on_a_refused_environment_start_without_another_call() {
+    let directory = tempfile::tempdir().unwrap();
+    for outcome in [
+        json!({
+            "outcome": "CHOOSE_ENVIRONMENT",
+            "environments": [{"key": "prod", "name": "Production"}, {"key": "stage", "name": "Staging"}],
+            "named": []
+        }),
+        json!({"outcome": "NO_ENVIRONMENT"}),
+        json!({"outcome": "UNUSABLE_START", "detail": "The start is after the question was asked."}),
+    ] {
+        let served = outcome.clone();
+        let routes = Router::new()
+            .route(
+                &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+                post(move || {
+                    let served = served.clone();
+                    async move { Json(served) }
+                }),
+            )
+            .route(
+                &format!("/api/v1/organizations/{ORG}/investigations/questions/{{id}}"),
+                get(|| async { panic!("a refused start has no investigation to read") }),
+            );
+        let server = ConfigServer::with_token(
+            configuration_result(json!({"status": "ANSWERED"})),
+            routes,
+            PERSONAL_ASK_TOKEN,
+        )
+        .await;
+        for json_flag in [false, true] {
+            let mut args = vec!["ask", "--repo", "acme/api", "why did checkout fail?"];
+            if json_flag {
+                args.push("--json");
+            }
+            let output = cli_with_token(
+                &server.origin,
+                &args,
+                directory.path(),
+                ORG,
+                false,
+                PERSONAL_ASK_TOKEN,
+            )
+            .await;
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                outcome
+            );
+        }
+        assert_eq!(server.frames.load(Ordering::SeqCst), 0, "{outcome}");
+    }
+}
+
+#[tokio::test]
+async fn ask_routes_code_questions_to_mcp_and_preserves_a_private_start_refusal() {
+    let directory = tempfile::tempdir().unwrap();
+    let pointer = json!({"environment_question": true, "detail": "Ask with a personal grant."});
+    let code = json!({"status": "ANSWERED"});
+    let args = ["ask", "--repo", "acme/api", "example"];
+    for (status, data, token) in [
+        (StatusCode::OK, &code, PERSONAL_ASK_TOKEN),
+        (StatusCode::FORBIDDEN, &code, PERSONAL_ASK_TOKEN),
+        (StatusCode::FORBIDDEN, &pointer, PERSONAL_ASK_TOKEN),
+        (StatusCode::FORBIDDEN, &pointer, TOKEN),
+    ] {
+        let routes = Router::new().route(
+            &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+            post(move |headers: HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {PERSONAL_ASK_TOKEN}"));
+                let body = if status == StatusCode::OK {
+                    json!({"outcome": "CODE_QUESTION"})
+                } else {
+                    json!({"title": "Forbidden", "status": 403, "detail": "Private beta admission required."})
+                };
+                (status, Json(body))
+            }),
+        );
+        let result = configuration_result(data.clone());
+        let server = ConfigServer::with_token(result.clone(), routes, token).await;
+        let output =
+            cli_with_token(&server.origin, &args, directory.path(), ORG, false, token).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+        assert_eq!(server.requests()[0]["name"], "ask_codebase");
+        if data == &pointer && token == PERSONAL_ASK_TOKEN {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Private beta admission required.")
+            );
+        } else {
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fix_and_session_private_beta_refusals_direct_admin_to_settings() {
+    let expected = format!("Fixes are in private beta. {PRIVATE_BETA_GUIDANCE}");
+
+    let body = json!({
+        "ok": false,
+        "error": {
+            "code": "PRIVATE_BETA_REQUIRED",
+            "message": "Fixes are in private beta. An organization administrator can request access in Settings -> Organization -> Private beta.",
+            "retryable": false
+        }
+    });
+    let mcp_result = json!({
+        "isError": true,
+        "structuredContent": body,
+        "content": [{"type": "text", "text": body.to_string()}]
+    });
+    let server = ConfigServer::start(mcp_result.clone()).await;
+    for args in [
+        vec!["fix", "context", SELECTED_REVIEW],
+        vec![
+            "fix",
+            "verify",
+            "--review",
+            SELECTED_REVIEW,
+            "--findings",
+            SELECTED_REVIEW,
+            "--commit",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
+        vec!["fix", "status", SELECTED_REVIEW],
+    ] {
+        let output = cli(&server.origin, &args).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            mcp_result
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&expected), "{args:?}: {stderr}");
+        assert_eq!(stderr.matches("Settings").count(), 1, "{args:?}: {stderr}");
+        assert!(!stderr.contains(TOKEN), "{stderr}");
+    }
+
+    let app = Router::new().fallback(|| async {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "title": "forbidden",
+                "status": 403,
+                "detail": "Fixes are in private beta. An organization administrator can request access in Settings → Organization → Private beta.",
+                "code": "private_beta_required"
+            })),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let rest_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for args in [
+        vec!["fix-prompt", SELECTED_REVIEW],
+        vec!["session", "prompt", SELECTED_REVIEW],
+    ] {
+        let output = cli(&origin, &args).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&expected), "{args:?}: {stderr}");
+        assert_eq!(stderr.matches("Settings").count(), 1, "{args:?}: {stderr}");
+        assert!(!stderr.contains("proofline login"), "{args:?}: {stderr}");
+        assert!(!stderr.contains(TOKEN), "{stderr}");
+    }
+    rest_server.abort();
+}
+
+#[tokio::test]
+async fn ask_coded_private_beta_refusal_skips_mcp_and_directs_admin_to_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let routes = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "title": "forbidden",
+                    "status": 403,
+                    "detail": "Investigations are in private beta for this organization. An organization administrator can request access in the console.",
+                    "code": "private_beta_required"
+                })),
+            )
+        }),
+    );
+    let server = ConfigServer::with_token(
+        configuration_result(json!({"status": "ANSWERED"})),
+        routes,
+        PERSONAL_ASK_TOKEN,
+    )
+    .await;
+    let output = cli_with_token(
+        &server.origin,
+        &["ask", "--repo", "acme/api", "why did checkout fail?"],
+        directory.path(),
+        ORG,
+        false,
+        PERSONAL_ASK_TOKEN,
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(server.requests().is_empty(), "should not fall back to MCP");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "Investigations are in private beta for this organization. {PRIVATE_BETA_GUIDANCE}"
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("in the console."), "{stderr}");
+}
+
+#[tokio::test]
+async fn guidance_off_a_terminal_and_with_json_prints_the_unchanged_document() {
+    let guidance = json!({"repository_id": REPOSITORY, "additional_prompt": null,
+        "rules": [{"owner": "organization", "name": "style", "revision": 1, "blocks_merge": false,
+                   "path_globs": [], "untrusted_text": "Prefer small PRs."}]});
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let body = guidance.clone();
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        let body = body.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            seen.lock().unwrap().push(path.clone());
+            if path.ends_with("/review-repository-source") {
+                return Json(json!({"repository_id": REPOSITORY}));
+            }
+            if path.ends_with("/review-guidance") {
+                return Json(body);
+            }
+            Json(json!({}))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let checkout = tempfile::tempdir().unwrap();
+    for args in [
+        ["init", "--quiet"].as_slice(),
+        &["remote", "add", "origin", "git@github.com:owner/repo.git"],
+    ] {
+        let status = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(checkout.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    }
+    let path = format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/review-guidance");
+    for args in [vec!["guidance"], vec!["guidance", "--json"]] {
+        let output = cli_with_git(&origin, &args, checkout.path()).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            guidance,
+            "{args:?}"
+        );
+        let reads: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter(|sent| sent.ends_with("/review-guidance"))
+            .collect();
+        assert_eq!(reads, std::slice::from_ref(&path), "{args:?}");
+    }
+    server.abort();
+}
+
+/// A remote host that settles no provider is resolved under the provider the
+/// organization registers for it, GitHub asked first. A recognized host and
+/// an explicit choice each cost one read. An unregistered host names both
+/// ways to choose.
+#[tokio::test]
+async fn an_unrecognized_remote_host_takes_the_provider_the_organization_registers() {
+    type Case = (
+        &'static str,
+        Option<&'static str>,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let registered = Arc::new(Mutex::new(String::new()));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (answers, seen) = (Arc::clone(&registered), Arc::clone(&requests));
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let (answers, seen) = (Arc::clone(&answers), Arc::clone(&seen));
+        async move {
+            if !request.uri().path().ends_with("/review-repository-source") {
+                return Json(json!({"repository_id": REPOSITORY, "rules": []})).into_response();
+            }
+            let query = request.uri().query().unwrap_or_default().to_owned();
+            seen.lock().unwrap().push(query.clone());
+            if query == *answers.lock().unwrap() {
+                return Json(json!({"repository_id": REPOSITORY})).into_response();
+            }
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"type": "urn:proofline:api:v2:not_found", "title": "Not Found",
+                    "status": 404, "detail": "repository not found", "code": "repository_not_found"})),
+            )
+                .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let query = |provider: &str, host: &str| {
+        format!("provider={provider}&host={host}&full_name=team%2Fsub%2Fapi")
+    };
+    let asked = |providers: &[&str], host: &str| -> Vec<String> {
+        providers
+            .iter()
+            .map(|provider| query(provider, host))
+            .collect()
+    };
+    // (remote host, registered provider, extra arguments, providers asked)
+    let cases: [Case; 7] = [
+        ("gitlab.com", Some("gitlab"), &[], &["gitlab"]),
+        (
+            "code.example.test",
+            Some("gitlab"),
+            &[],
+            &["github", "gitlab"],
+        ),
+        ("ghe.example.test", Some("github"), &[], &["github"]),
+        (
+            "git.example.test",
+            Some("git"),
+            &[],
+            &["github", "gitlab", "git"],
+        ),
+        (
+            "code.example.test",
+            Some("gitlab"),
+            &["--source-provider", "gitlab"],
+            &["gitlab"],
+        ),
+        // The explicit choice wins even where the organization registers another.
+        (
+            "code.example.test",
+            Some("gitlab"),
+            &["--source-provider", "github"],
+            &["github"],
+        ),
+        ("code.example.test", None, &[], &["github", "gitlab", "git"]),
+    ];
+    for (host, provider, extra, expected) in cases {
+        let checkout = tempfile::tempdir().unwrap();
+        let remote = format!("git@{host}:team/sub/api.git");
+        for args in [
+            ["init", "--quiet"].as_slice(),
+            &["remote", "add", "origin", &remote],
+        ] {
+            let status = tokio::process::Command::new("git")
+                .args(args)
+                .current_dir(checkout.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+        }
+        *registered.lock().unwrap() = provider
+            .map(|provider| query(provider, host))
+            .unwrap_or_default();
+        let mut args = vec!["guidance", "--json"];
+        args.extend_from_slice(extra);
+        let output = cli_with_git(&origin, &args, checkout.path()).await;
+        assert_eq!(
+            std::mem::take(&mut *requests.lock().unwrap()),
+            asked(expected, host),
+            "{host} {extra:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let resolves = provider.is_some_and(|provider| expected.last() == Some(&provider));
+        assert_eq!(
+            output.status.success(),
+            resolves,
+            "{host} {extra:?}: {stderr}"
+        );
+        if provider.is_none() {
+            assert!(
+                stderr.contains("registers no repository team/sub/api on code.example.test")
+                    && stderr.contains("--source-provider")
+                    && stderr.contains("PROOFLINE_SOURCE_PROVIDER"),
+                "{stderr}"
+            );
+        }
+    }
+    server.abort();
+}
+
+fn program_word() -> String {
+    let path = env!("CARGO_BIN_EXE_proofline");
+    if cfg!(windows) {
+        format!("& \"{path}\"")
+    } else if path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_'))
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// Give each expected command the running binary and selected test service.
+fn on(origin: &str, text: &str) -> String {
+    text.replace(
+        "proofline --org",
+        &format!("{} --base-url {origin} --org", program_word()),
+    )
 }

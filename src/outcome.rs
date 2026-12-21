@@ -97,6 +97,27 @@ pub fn terminal(review: &ReviewDetail) -> Option<Outcome> {
     }
 }
 
+/// Why a review's result is incomplete, in the codes its detail prints: the
+/// review-level gap, then the CODE gaps, then each environment assessment's,
+/// each code once.
+pub(crate) fn gaps(review: &ReviewDetail) -> Vec<String> {
+    let mut gaps: Vec<String> = review_gap(review).map(str::to_owned).into_iter().collect();
+    if let Some(code) = code_assessment(review) {
+        gaps.extend(code_gap(code).unwrap_or_default());
+    } else if code_unavailable(review) {
+        gaps.push("CODE_ASSESSMENT_UNAVAILABLE".to_owned());
+    }
+    gaps.extend(
+        review
+            .assessments
+            .iter()
+            .flat_map(|item| gap(item).unwrap_or_default()),
+    );
+    let mut seen = std::collections::HashSet::new();
+    gaps.retain(|code| seen.insert(code.clone()));
+    gaps
+}
+
 /// A review-level gap, apart from the CODE and environment assessment gaps.
 pub(crate) fn review_gap(review: &ReviewDetail) -> Option<&'static str> {
     if usize::try_from(review.assessment_count).ok() != Some(review.assessments.len()) {
@@ -196,6 +217,39 @@ pub(crate) fn code_gap(code: &CodeAssessment) -> Option<Vec<String>> {
         reasons.push("CODE_ASSESSMENT_STATE_UNAVAILABLE".to_owned());
     }
     (!reasons.is_empty()).then_some(reasons)
+}
+
+/// The public cause of a review that credits could not pay for.
+pub(crate) const OUT_OF_CREDITS: &str = "OUT_OF_CREDITS";
+
+/// The next step for a review that credits could not pay for. An organization
+/// model provider key can fund eligible code reviews only, so each combination
+/// says which part a key can cover and which needs hosted credits.
+pub(crate) fn credit_repair(code: bool, environment: bool) -> Option<&'static str> {
+    match (code, environment) {
+        (true, false) => Some(
+            "The code review ran out of credits. A model manager can use the Free tier when the repository's model uses the organization's active API key, unless the organization requires zero retention. Otherwise, fund hosted credits through Billing or sales. Then run the review again.",
+        ),
+        (false, true) => Some(
+            "Environment checks ran out of credits. They need hosted credits, which an organization API key does not provide. Fund them through Billing or sales, then run the review again.",
+        ),
+        (true, true) => Some(
+            "The code review and environment checks ran out of credits. The organization's active API key on the repository's model can cover the code review under the Free tier, unless the organization requires zero retention. Environment checks still need hosted credits through Billing or sales before you run the review again.",
+        ),
+        (false, false) => None,
+    }
+}
+
+/// [`credit_repair`] for a review whose code lane or environment assessments
+/// record `OUT_OF_CREDITS`.
+pub(crate) fn review_credit_repair(review: &ReviewDetail) -> Option<&'static str> {
+    let out = |gap: Option<Vec<String>>| {
+        gap.is_some_and(|codes| codes.iter().any(|code| code == OUT_OF_CREDITS))
+    };
+    credit_repair(
+        code_assessment(review).is_some_and(|code| out(code_gap(code))),
+        review.assessments.iter().any(|item| out(gap(item))),
+    )
 }
 
 /// Why an assessment's result is incomplete, or `None` when it is complete.
@@ -336,10 +390,12 @@ mod tests {
             head_commit_sha: None,
             open_items: None,
             pull_request_number: Some(7),
+            merge_group_pull_request_numbers: None,
             repository_id: None,
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(1),
             local_reverifications: Vec::new(),
+            environment_coverage: None,
         }
     }
 
@@ -354,6 +410,7 @@ mod tests {
             lifecycle_state: lifecycle_state.to_owned(),
             remediation: None,
             evidence_refs: Vec::new(),
+            rule_refs: Vec::new(),
         }
     }
 

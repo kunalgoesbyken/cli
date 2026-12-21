@@ -4,27 +4,23 @@ use secrecy::SecretString;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Stdin, Stdout};
 use uuid::Uuid;
 
 use crate::api::{Http, McpHttpError};
 use crate::credentials::Credential;
+use crate::organization_name::ListedOrganization;
 
-const FRAME_LIMIT: usize = 8192;
+const FRAME_LIMIT: usize = 256 * 1024;
 const PROTOCOL: &str = "2025-11-25";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum McpError {
     #[error(transparent)]
     Http(#[from] McpHttpError),
-    #[error("MCP input exceeds 8192 bytes")]
+    #[error("MCP input exceeds {FRAME_LIMIT} bytes")]
     TooLarge,
     #[error("MCP input is not UTF-8")]
     Utf8,
-    #[error("MCP input ended before its newline delimiter")]
-    Incomplete,
-    #[error("MCP input could not be read")]
-    Input,
     #[error("MCP input is not valid JSON")]
     Parse,
     #[error("MCP input is not a JSON-RPC 2.0 request or notification")]
@@ -37,48 +33,6 @@ pub(crate) enum McpError {
     Response,
     #[error("MCP organization_id must match the selected organization (--org or stored sign-in)")]
     Organization,
-    #[error("MCP output could not be written")]
-    Output,
-}
-
-impl McpError {
-    fn code(&self) -> i32 {
-        match self {
-            Self::Utf8 | Self::Parse => -32700,
-            Self::TooLarge | Self::Incomplete | Self::Envelope | Self::Organization => -32600,
-            Self::Http(_)
-            | Self::Input
-            | Self::Lifecycle
-            | Self::Version
-            | Self::Response
-            | Self::Output => -32000,
-        }
-    }
-
-    fn category(&self) -> &'static str {
-        match self {
-            Self::Http(error) => error.category(),
-            Self::TooLarge | Self::Utf8 | Self::Incomplete | Self::Input | Self::Organization => {
-                "input"
-            }
-            Self::Parse | Self::Envelope => "jsonrpc",
-            Self::Lifecycle | Self::Version => "lifecycle",
-            Self::Response => "response",
-            Self::Output => "output",
-        }
-    }
-
-    fn response(&self, id: Option<&RequestId>) -> Value {
-        let mut data = json!({"category": self.category()});
-        if let Self::Http(McpHttpError::Http(status)) = self {
-            data["http_status"] = json!(status);
-        }
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": self.code(), "message": self.to_string(), "data": data}
-        })
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -244,30 +198,6 @@ impl Session {
     }
 }
 
-async fn read_frame(input: &mut BufReader<Stdin>) -> Result<Option<Vec<u8>>, McpError> {
-    let mut frame = Vec::with_capacity(FRAME_LIMIT);
-    loop {
-        let available = input.fill_buf().await.map_err(|_| McpError::Input)?;
-        if available.is_empty() {
-            return if frame.is_empty() {
-                Ok(None)
-            } else {
-                Err(McpError::Incomplete)
-            };
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let length = newline.unwrap_or(available.len());
-        if length > FRAME_LIMIT - frame.len() {
-            return Err(McpError::TooLarge);
-        }
-        frame.extend_from_slice(&available[..length]);
-        input.consume(length + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return Ok(Some(frame));
-        }
-    }
-}
-
 fn decode_response(body: &[u8], id: &RequestId) -> Result<Value, McpError> {
     let value = serde_json::from_slice::<Envelope>(body)
         .map_err(|_| McpError::Response)?
@@ -313,58 +243,6 @@ async fn relay(
     Ok(response)
 }
 
-async fn write(output: &mut Stdout, response: &Value) -> Result<(), McpError> {
-    let mut encoded = serde_json::to_vec(response).map_err(|_| McpError::Output)?;
-    encoded.push(b'\n');
-    output
-        .write_all(&encoded)
-        .await
-        .map_err(|_| McpError::Output)?;
-    output.flush().await.map_err(|_| McpError::Output)
-}
-
-pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpError> {
-    let mut input = BufReader::with_capacity(FRAME_LIMIT, tokio::io::stdin());
-    let mut output = tokio::io::stdout();
-    let mut session = Session::New;
-    loop {
-        // Do not leave an uncancellable stdin read alive while waiting for
-        // HTTP or output. A failed transport can then terminate with stdin open.
-        let frame = match read_frame(&mut input).await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                write(&mut output, &error.response(None)).await?;
-                return Err(error);
-            }
-        };
-        let message = match Message::parse(&frame) {
-            Ok(message) => message,
-            Err(error) => {
-                write(&mut output, &error.response(None)).await?;
-                return Err(error);
-            }
-        };
-        match relay(http, token, &mut session, &message, frame).await {
-            Ok(Some(response)) => write(&mut output, &response).await?,
-            Ok(None) => {}
-            Err(error) => {
-                if let Some(id) = &message.id {
-                    write(&mut output, &error.response(Some(id))).await?;
-                }
-                // A probe before the handshake or a timed-out request does not
-                // invalidate the session. A timeout does not replay the POST.
-                let keep_session = matches!(error, McpError::Lifecycle)
-                    || (message.id.is_some()
-                        && matches!(error, McpError::Http(McpHttpError::Timeout)));
-                if !keep_session {
-                    return Err(error);
-                }
-            }
-        }
-    }
-}
-
 /// One native command targets its resolved organization using the bridge's
 /// negotiated, bounded transport. The raw stdio relay never uses this selector.
 pub(crate) async fn call(
@@ -406,6 +284,18 @@ pub(crate) async fn sole_organization(
             .and_then(|id| serde_json::from_value(id.clone()).ok()),
         _ => None,
     })
+}
+
+/// The stored grant's organization as `list_organizations` reports it, or
+/// `None` when the listing omits it.
+pub(crate) async fn listed_organization(
+    http: &Http,
+    credential: &Credential,
+) -> Result<Option<ListedOrganization>, McpError> {
+    let listed = exchange(http, &credential.token, "list_organizations", json!({})).await?;
+    Ok(listed
+        .pointer("/structuredContent/data")
+        .and_then(|data| ListedOrganization::find(data, credential.organization_id)))
 }
 
 async fn exchange(
